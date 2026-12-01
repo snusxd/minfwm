@@ -13,6 +13,11 @@ let package = Package(
         .executableTarget(
             name: "MinfwmApp",
             path: "Sources/MinfwmApp"
+        ),
+        .testTarget(
+            name: "MinfwmAppTests",
+            dependencies: ["MinfwmApp"],
+            path: "Tests/MinfwmAppTests"
         )
     ]
 )

@@ -5,8 +5,22 @@ import SwiftUI
 struct MinfwmApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var monitor = PermissionsMonitor()
-    @StateObject private var configStore = ConfigStore()
+    @StateObject private var configStore: ConfigStore
+    @StateObject private var updateManager: UpdateManager
     @Environment(\.openWindow) private var openWindow
+    @State private var isServiceTransitioning = false
+
+    init() {
+        let store = ConfigStore()
+        _configStore = StateObject(wrappedValue: store)
+        let manager = UpdateManager(onBeforeInstall: { [weak store] in
+            store?.stopService()
+        })
+        _updateManager = StateObject(wrappedValue: manager)
+        Task { @MainActor in
+            manager.startAutomaticChecksIfEnabled()
+        }
+    }
 
     var body: some Scene {
         Window("minfWM", id: "onboarding") {
@@ -32,7 +46,7 @@ struct MinfwmApp: App {
         .defaultPosition(.center)
 
         Window("minfWM Settings", id: "settings") {
-            SettingsView(store: configStore, monitor: monitor) {
+            SettingsView(store: configStore, monitor: monitor, updateManager: updateManager) {
                 NSApplication.shared.activate(ignoringOtherApps: true)
                 openWindow(id: "onboarding")
             }
@@ -41,31 +55,50 @@ struct MinfwmApp: App {
         .defaultPosition(.center)
 
         MenuBarExtra {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("minfWM")
-                    .font(.headline)
-                Text(configStore.isServiceRunning ? "Service: Running" : "Service: Stopped")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            Menu {
+                Button("Start") {
+                    configStore.startService()
+                }
+                .disabled(configStore.isServiceRunning || isServiceTransitioning)
+
+                Button("Stop") {
+                    configStore.stopService()
+                }
+                .disabled(!configStore.isServiceRunning || isServiceTransitioning)
+
+                Button("Restart") {
+                    restartService()
+                }
+                .disabled(!configStore.isServiceRunning || isServiceTransitioning)
+            } label: {
+                Label {
+                    Text("Service")
+                } icon: {
+                    Image(nsImage: Self.statusDotImage(color: serviceDotColor))
+                }
             }
-            .padding(.horizontal, 4)
+
+            if case .available(let release) = updateManager.state {
+                Button {
+                    updateManager.promptForUpdateConfirmation(release)
+                } label: {
+                    Label {
+                        Text("Update available")
+                    } icon: {
+                        Image(nsImage: Self.statusDotImage(color: .systemBlue))
+                    }
+                }
+            }
 
             Divider()
 
-            Button("Settings...") {
+            Button("Settings") {
                 NSApplication.shared.activate(ignoringOtherApps: true)
                 openWindow(id: "settings")
             }
             .keyboardShortcut(",")
 
-            Button("Open Onboarding...") {
-                NSApplication.shared.activate(ignoringOtherApps: true)
-                openWindow(id: "onboarding")
-            }
-
-            Divider()
-
-            Button("Quit minfWM") {
+            Button("Quit") {
                 NSApplication.shared.terminate(nil)
             }
             .keyboardShortcut("q")
@@ -73,6 +106,35 @@ struct MinfwmApp: App {
             Image(nsImage: Self.menuBarIcon())
                 .accessibilityLabel("minfWM")
         }
+    }
+
+    private var serviceDotColor: NSColor {
+        if isServiceTransitioning {
+            return .systemOrange
+        }
+        return configStore.isServiceRunning ? .systemGreen : .systemRed
+    }
+
+    private func restartService() {
+        isServiceTransitioning = true
+        configStore.stopService()
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(250))
+            configStore.startService()
+            isServiceTransitioning = false
+        }
+    }
+
+    private static func statusDotImage(color: NSColor) -> NSImage {
+        let size = NSSize(width: 10, height: 10)
+        let image = NSImage(size: size, flipped: false) { rect in
+            let dotRect = NSRect(x: 1, y: 1, width: 8, height: 8)
+            color.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+            return true
+        }
+        image.isTemplate = false
+        return image
     }
 
     private static func menuBarIcon() -> NSImage {

@@ -60,6 +60,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 struct SettingsView: View {
     @ObservedObject var store: ConfigStore
     @ObservedObject var monitor: PermissionsMonitor
+    @ObservedObject var updateManager: UpdateManager
     let onOpenOnboarding: () -> Void
 
     @State private var selectedSection: SettingsSection = .general
@@ -212,6 +213,175 @@ struct SettingsView: View {
                     .controlSize(.small)
                 }
             }
+
+            updatesCard
+        }
+    }
+
+    private var isUpdateBusy: Bool {
+        switch updateManager.state {
+        case .checking, .downloading, .installing:
+            return true
+        case .idle, .upToDate, .available, .error:
+            return false
+        }
+    }
+
+    private var updatesCard: some View {
+        SettingsCard(title: "Updates") {
+            SettingsRow(
+                title: "Version \(updateManager.currentVersion)",
+                subtitle: updateStatusSubtitle
+            ) {
+                Button("Check for updates") {
+                    updateManager.checkForUpdates(userInitiated: true)
+                }
+                .controlSize(.small)
+                .disabled(isUpdateBusy)
+            }
+
+            SoftDivider()
+
+            SettingsRow(
+                title: "Automatically check for updates",
+                subtitle: "Check GitHub Releases in the background once a day"
+            ) {
+                Toggle("", isOn: $updateManager.autoCheckEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+
+            SoftDivider()
+
+            SettingsRow(
+                title: "Automatically install updates",
+                subtitle: updateManager.canSelfInstall
+                    ? "Ask for confirmation before installing updates found automatically"
+                    : "Requires running minfWM from a writable .app bundle"
+            ) {
+                Toggle("", isOn: $updateManager.autoInstallEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(!updateManager.autoCheckEnabled || !updateManager.canSelfInstall)
+            }
+
+            updateStateView
+        }
+    }
+
+    private var updateStatusSubtitle: String? {
+        guard let lastChecked = updateManager.lastCheckedAt else { return nil }
+        return "Last checked \(lastChecked.formatted(date: .abbreviated, time: .shortened))"
+    }
+
+    @ViewBuilder
+    private var updateStateView: some View {
+        switch updateManager.state {
+        case .idle:
+            EmptyView()
+
+        case .checking:
+            SoftDivider()
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Checking for updates...")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+        case .upToDate:
+            SoftDivider()
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                Text("You're up to date")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+        case .available(let release):
+            SoftDivider()
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("minfWM \(release.version) is available")
+                        .font(.callout.weight(.medium))
+                    Link("View release notes on GitHub", destination: release.htmlURL)
+                        .font(.caption)
+                }
+
+                Spacer()
+
+                if updateManager.canSelfInstall {
+                    Button("Install & Restart") {
+                        updateManager.installUpdate()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else {
+                    Button("Download Release") {
+                        updateManager.openReleasePage()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+        case .downloading(let progress):
+            SoftDivider()
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Downloading update...")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(Int((min(max(progress, 0), 1) * 100).rounded()))%")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                ProgressView(value: min(max(progress, 0), 1))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+        case .installing:
+            SoftDivider()
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Installing update and restarting...")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+        case .error(let message):
+            SoftDivider()
+            HStack(alignment: .center, spacing: 12) {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer()
+
+                Button("Open GitHub Releases") {
+                    updateManager.openReleasePage()
+                }
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
     }
 
