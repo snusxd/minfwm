@@ -39,6 +39,17 @@ struct DisplayGeometry {
 
 [[nodiscard]] bool canUseNativePosition(Rect frame, Rect usableBounds) noexcept;
 
+// Returns the camera position (at scale = 1) that centers `rect` within
+// `usableBounds` on a display with `bounds`, clamping `y` so windows taller
+// than `usableBounds` do not extend above `usableBounds.y`.
+[[nodiscard]] Point cameraTargetToCenterRect(Rect rect, Rect bounds, Rect usableBounds) noexcept;
+
+// Returns the virtual top-left origin that centers a window of `windowSize`
+// within `usableBounds` for a display at `camera` and `scale`, clamping `y`
+// so windows taller than `usableBounds` do not extend above `usableBounds.y`.
+[[nodiscard]] Point windowOriginToCenterInUsableBounds(
+    Size windowSize, Point camera, float scale, Rect bounds, Rect usableBounds) noexcept;
+
 enum class SnapTuning { automatic, leading, center, trailing };
 
 // Snaps a panning camera viewport to the edges of a nearby near-fullscreen window.

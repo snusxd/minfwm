@@ -16,6 +16,32 @@ bool canUseNativePosition(Rect frame, Rect usable) noexcept {
     return visibleWidth >= std::min(40.0f, frame.w) && visibleHeight >= std::min(40.0f, frame.h);
 }
 
+Point cameraTargetToCenterRect(Rect rect, Rect bounds, Rect usableBounds) noexcept {
+    const float usableOffsetX = usableBounds.x - bounds.x;
+    const float usableOffsetY = usableBounds.y - bounds.y;
+    const float targetX = rect.x + rect.w / 2.0f - (usableOffsetX + usableBounds.w / 2.0f);
+    float targetY = rect.y + rect.h / 2.0f - (usableOffsetY + usableBounds.h / 2.0f);
+    if (rect.h > usableBounds.h) {
+        targetY = rect.y - usableOffsetY;
+    }
+    return {targetX, targetY};
+}
+
+Point windowOriginToCenterInUsableBounds(
+    Size windowSize, Point camera, float scale, Rect bounds, Rect usableBounds) noexcept {
+    const float safeScale = (std::isfinite(scale) && scale > 0.0f) ? scale : 1.0f;
+    const float usableOffsetX = usableBounds.x - bounds.x;
+    const float usableOffsetY = usableBounds.y - bounds.y;
+    const float targetX = camera.x + (usableOffsetX + usableBounds.w / 2.0f) / safeScale -
+                          windowSize.width / 2.0f;
+    float targetY = camera.y + (usableOffsetY + usableBounds.h / 2.0f) / safeScale -
+                    windowSize.height / 2.0f;
+    if (windowSize.height * safeScale > usableBounds.h) {
+        targetY = camera.y + usableOffsetY / safeScale;
+    }
+    return {targetX, targetY};
+}
+
 Rect snapViewportToNearFullscreenWindow(Rect previousViewport, Rect viewport,
                                          Rect window, float edgeThreshold,
                                          SnapTuning horizontal, SnapTuning vertical) noexcept {

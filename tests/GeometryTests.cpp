@@ -424,5 +424,89 @@ int main() {
     expect(!canUseNativePosition({100, 1050, 640, 480}, usable), "below-screen frame keeps translation");
     expect(canUseNativePosition({-1800, -200, 640, 480}, {-1920, -269, 1920, 1049}), "native placement accepts negative display origins");
     expect(!canUseNativePosition({NAN, 100, 640, 480}, usable), "invalid native placement is rejected");
+
+    // Camera centering against usableBounds (menu bar + Dock + secondary display).
+    {
+        const Rect displayBounds{0, 0, 1512, 982};
+        const Rect menuBarUsable{0, 37, 1512, 945};
+        const Rect maximized{1000, 37, 1512, 945};
+        DisplayState ds({20, displayBounds});
+        const Point camTarget = cameraTargetToCenterRect(maximized, displayBounds, menuBarUsable);
+        ds.camera().setPosition(camTarget.x, camTarget.y);
+        const Rect physical = ds.virtualToPhysical(maximized);
+        expectNear(physical.x, menuBarUsable.x, "maximized window x lands on usableBounds.x");
+        expectNear(physical.y, menuBarUsable.y, "maximized window y stays flush below menu bar");
+        expect(canUseNativePosition(physical, menuBarUsable), "maximized window retains native position");
+    }
+    {
+        // Menu bar + bottom Dock and left Dock.
+        const Rect displayBounds{0, 0, 1512, 982};
+        const Rect bottomDockUsable{0, 37, 1512, 875};
+        const Rect maxBottomDock{250, 37, 1512, 875};
+        DisplayState dsBottom({21, displayBounds});
+        const Point camBottom = cameraTargetToCenterRect(maxBottomDock, displayBounds, bottomDockUsable);
+        dsBottom.camera().setPosition(camBottom.x, camBottom.y);
+        const Rect physBottom = dsBottom.virtualToPhysical(maxBottomDock);
+        expectNear(physBottom.x, bottomDockUsable.x, "bottom-dock maximized x matches usableBounds.x");
+        expectNear(physBottom.y, bottomDockUsable.y, "bottom-dock maximized y matches usableBounds.y");
+
+        const Rect leftDockUsable{70, 37, 1442, 945};
+        const Rect maxLeftDock{-300, 37, 1442, 945};
+        DisplayState dsLeft({22, displayBounds});
+        const Point camLeft = cameraTargetToCenterRect(maxLeftDock, displayBounds, leftDockUsable);
+        dsLeft.camera().setPosition(camLeft.x, camLeft.y);
+        const Rect physLeft = dsLeft.virtualToPhysical(maxLeftDock);
+        expectNear(physLeft.x, leftDockUsable.x, "left-dock maximized x matches usableBounds.x");
+        expectNear(physLeft.y, leftDockUsable.y, "left-dock maximized y matches usableBounds.y");
+    }
+    {
+        // Secondary display with non-zero/negative origin.
+        const Rect secBounds{-1920, -100, 1920, 1080};
+        const Rect secUsable{-1920, -75, 1920, 1055};
+        const Rect secMaximized{-1200, -75, 1920, 1055};
+        DisplayState dsSec({23, secBounds});
+        const Point camSec = cameraTargetToCenterRect(secMaximized, secBounds, secUsable);
+        dsSec.camera().setPosition(camSec.x, camSec.y);
+        const Rect physSec = dsSec.virtualToPhysical(secMaximized);
+        expectNear(physSec.x, secUsable.x, "negative-origin secondary maximized x matches usableBounds.x");
+        expectNear(physSec.y, secUsable.y, "negative-origin secondary maximized y matches usableBounds.y");
+        expect(canUseNativePosition(physSec, secUsable), "negative-origin maximized retains native position");
+    }
+    {
+        // Hidden menu bar (usable == bounds).
+        const Rect fullBounds{0, 0, 1920, 1080};
+        const Rect smallWin{400, 200, 800, 600};
+        DisplayState dsFull({24, fullBounds});
+        const Point camFull = cameraTargetToCenterRect(smallWin, fullBounds, fullBounds);
+        dsFull.camera().setPosition(camFull.x, camFull.y);
+        const Rect physFull = dsFull.virtualToPhysical(smallWin);
+        expectNear(physFull.x, 560, "hidden menu bar centers x in full bounds");
+        expectNear(physFull.y, 240, "hidden menu bar centers y in full bounds");
+    }
+    {
+        // Window taller than usableBounds: top clamped to usableBounds.y.
+        const Rect displayBounds{0, 0, 1512, 982};
+        const Rect menuBarUsable{0, 37, 1512, 945};
+        const Rect tallWin{300, 37, 800, 1100};
+        DisplayState dsTall({25, displayBounds});
+        const Point camTall = cameraTargetToCenterRect(tallWin, displayBounds, menuBarUsable);
+        dsTall.camera().setPosition(camTall.x, camTall.y);
+        const Rect physTall = dsTall.virtualToPhysical(tallWin);
+        expectNear(physTall.y, menuBarUsable.y, "taller-than-usable window top is clamped to usableBounds.y");
+        expect(physTall.y >= menuBarUsable.y, "taller-than-usable window does not intrude into menu bar");
+        expect(canUseNativePosition(physTall, menuBarUsable), "taller-than-usable window retains native position");
+    }
+    {
+        // windowOriginToCenterInUsableBounds centers within usableBounds and clamps tall windows.
+        const Rect displayBounds{0, 0, 1512, 982};
+        const Rect menuBarUsable{0, 37, 1512, 945};
+        const Point origin = windowOriginToCenterInUsableBounds(
+            {1512, 945}, {0, 0}, 1.0f, displayBounds, menuBarUsable);
+        expectNear(origin.x, 0, "centerWindow places maximized window at usableBounds.x");
+        expectNear(origin.y, 37, "centerWindow places maximized window at usableBounds.y");
+        const Point tallOrigin = windowOriginToCenterInUsableBounds(
+            {800, 1100}, {0, 0}, 1.0f, displayBounds, menuBarUsable);
+        expectNear(tallOrigin.y, 37, "centerWindow clamps taller-than-usable window to usableBounds.y");
+    }
     return failures == 0 ? 0 : 1;
 }

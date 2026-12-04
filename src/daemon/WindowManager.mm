@@ -1238,11 +1238,12 @@ void WindowManager::updateWindows(int64_t displayId) {
 void WindowManager::centerWindow(std::shared_ptr<ClientWindow> window) {
     if (!window || !window->virtualCoordinatesInitialized) return;
     Display& display = displayForWindow(window->ref());
-    const core::Rect bounds = display.state().geometry().bounds;
+    const core::Point target = core::windowOriginToCenterInUsableBounds(
+        {window->virtualRect.w, window->virtualRect.h}, display.camera().position(),
+        display.state().scale(), display.state().geometry().bounds, display.usableBounds());
     window->positionAnimation = ClientWindow::PositionAnimation{
         {window->virtualRect.x, window->virtualRect.y},
-        {display.camera().x() + bounds.w / display.state().scale() / 2.0f - window->virtualRect.w / 2.0f,
-         display.camera().y() + bounds.h / display.state().scale() / 2.0f - window->virtualRect.h / 2.0f},
+        target,
         CACurrentMediaTime()};
 }
 
@@ -1307,11 +1308,8 @@ void WindowManager::centerCameraOnWindow(AXUIElementRef element) {
     if (!window || !window->virtualCoordinatesInitialized) return;
     for (auto& display : m_displays) {
         if (!display->windowPool().findWindowByAXRef(element)) continue;
-        const core::Rect bounds = display->state().geometry().bounds;
-        display->state().animateCameraTo(
-            core::Point{
-                window->virtualRect.x - bounds.w / 2.0f + window->virtualRect.w / 2.0f,
-                window->virtualRect.y - bounds.h / 2.0f + window->virtualRect.h / 2.0f});
+        display->state().animateCameraTo(core::cameraTargetToCenterRect(
+            window->virtualRect, display->state().geometry().bounds, display->usableBounds()));
         return;
     }
 }
@@ -1332,10 +1330,8 @@ void WindowManager::centerCameraToFocusedWindow() {
 
         if (display->state().overviewActive()) {
             const core::Rect bounds = display->state().geometry().bounds;
-            const core::Rect frame = focused->virtualRect;
-            const core::Point target{
-                frame.x + frame.w / 2.0f - bounds.w / 2.0f,
-                frame.y + frame.h / 2.0f - bounds.h / 2.0f};
+            const core::Point target = core::cameraTargetToCenterRect(
+                focused->virtualRect, bounds, display->usableBounds());
             m_focusedWindow = CFRef<AXUIElementRef>::retain(focused->ref());
             if (!display->state().beginReturn(target)) {
                 display->state().resetZoom({bounds.x + bounds.w / 2.0f,
@@ -1649,8 +1645,8 @@ void WindowManager::applyOverviewExit() {
         std::optional<core::Point> target;
         std::optional<core::Point> anchor;
         if (m_overviewFocus && display->windowPool().findWindowByWID(m_overviewFocus->wid())) {
-            const auto frame = m_overviewFocus->virtualRect;
-            target = core::Point{frame.x + frame.w / 2 - bounds.w / 2, frame.y + frame.h / 2 - bounds.h / 2};
+            target = core::cameraTargetToCenterRect(
+                m_overviewFocus->virtualRect, bounds, display->usableBounds());
         }
         if (!request.selectWindow && mode == "mouse" && displayForPoint(request.pointer).id() == display->id()) anchor = request.pointer;
         if ((display->state().overviewActive() || target) && !display->state().beginReturn(target, anchor)) {
