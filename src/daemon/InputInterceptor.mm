@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <dlfcn.h>
 #include <limits>
+#include <unistd.h>
 
 namespace {
 
@@ -51,11 +52,45 @@ CGEventFlags flagsForModifiers(const std::vector<std::string>& modifiers,
     return flags;
 }
 
+constexpr CGEventFlags kModifierMask = kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate |
+    kCGEventFlagMaskShift | kCGEventFlagMaskControl;
+
 bool matchesModifierChord(CGEventFlags eventFlags, const std::vector<std::string>& modifiers,
                           const std::vector<std::string>& superModifiers) {
-    constexpr CGEventFlags kModifierMask = kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate |
-        kCGEventFlagMaskShift | kCGEventFlagMaskControl;
     return (eventFlags & kModifierMask) == flagsForModifiers(modifiers, superModifiers);
+}
+
+bool matchesAnyModifierChord(CGEventFlags eventFlags,
+                             const std::vector<std::vector<std::string>>& chords,
+                             const std::vector<std::string>& superModifiers) {
+    return std::any_of(chords.begin(), chords.end(), [&](const std::vector<std::string>& chord) {
+        return matchesModifierChord(eventFlags, chord, superModifiers);
+    });
+}
+
+std::string mouseButtonToken(int64_t button) {
+    if (button == 0) return "LMB";
+    if (button == 1) return "RMB";
+    if (button == 2) return "MMB";
+    if (button >= 3 && button < 32) return "MB" + std::to_string(button + 1);
+    return {};
+}
+
+bool matchPanShortcut(int64_t button, CGEventFlags eventFlags,
+                      const std::vector<std::vector<std::string>>& shortcuts,
+                      const std::vector<std::string>& superModifiers,
+                      std::vector<std::string>& matchedModifiers) {
+    const std::string token = mouseButtonToken(button);
+    if (token.empty()) return false;
+    for (const auto& shortcut : shortcuts) {
+        if (shortcut.empty() || shortcut.back() != token) continue;
+        std::vector<std::string> mods(shortcut.begin(), shortcut.end() - 1);
+        if (matchesModifierChord(eventFlags, mods, superModifiers)) {
+            matchedModifiers = std::move(mods);
+            return true;
+        }
+    }
+    return false;
 }
 
 int64_t keyCodeForShortcut(const std::vector<std::string>& shortcut) {
@@ -66,6 +101,81 @@ int64_t keyCodeForShortcut(const std::vector<std::string>& shortcut) {
         45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6,
     };
     return keyCodes[shortcut.back()[0] - 'A'];
+}
+
+bool matchesKeyShortcut(int64_t keycode, CGEventFlags eventFlags,
+                        const std::vector<std::vector<std::string>>& shortcuts,
+                        const std::vector<std::string>& superModifiers) {
+    for (const auto& shortcut : shortcuts) {
+        if (shortcut.size() < 2 || keycode != keyCodeForShortcut(shortcut)) continue;
+        const std::vector<std::string> mods(shortcut.begin(), shortcut.end() - 1);
+        if (matchesModifierChord(eventFlags, mods, superModifiers)) return true;
+    }
+    return false;
+}
+
+bool isDesktopWallpaperAtPoint(CGPoint location) {
+    auto windows = minfwm::CFRef<CFArrayRef>::adopt(
+        CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
+    if (!windows) return false;
+
+    const pid_t selfPid = getpid();
+    const int desktopIconLayer = CGWindowLevelForKey(kCGDesktopIconWindowLevelKey);
+    const CFIndex count = CFArrayGetCount(windows.get());
+    for (CFIndex i = 0; i < count; ++i) {
+        const auto info = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(windows.get(), i));
+        if (!info || CFGetTypeID(info) != CFDictionaryGetTypeID()) continue;
+
+        int64_t ownerPid = 0;
+        const auto pidVal = static_cast<CFNumberRef>(CFDictionaryGetValue(info, kCGWindowOwnerPID));
+        if (pidVal && CFGetTypeID(pidVal) == CFNumberGetTypeID() &&
+            CFNumberGetValue(pidVal, kCFNumberSInt64Type, &ownerPid) && ownerPid == selfPid) {
+            continue;
+        }
+
+        double alpha = 1.0;
+        const auto alphaVal = static_cast<CFNumberRef>(CFDictionaryGetValue(info, kCGWindowAlpha));
+        if (alphaVal && CFGetTypeID(alphaVal) == CFNumberGetTypeID() &&
+            CFNumberGetValue(alphaVal, kCFNumberDoubleType, &alpha) && alpha <= 0.0) {
+            continue;
+        }
+
+        const auto boundsDict = static_cast<CFDictionaryRef>(CFDictionaryGetValue(info, kCGWindowBounds));
+        CGRect bounds{};
+        if (!boundsDict || CFGetTypeID(boundsDict) != CFDictionaryGetTypeID() ||
+            !CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds) ||
+            !CGRectContainsPoint(bounds, location)) {
+            continue;
+        }
+
+        int layer = 0;
+        const auto layerVal = static_cast<CFNumberRef>(CFDictionaryGetValue(info, kCGWindowLayer));
+        if (layerVal && CFGetTypeID(layerVal) == CFNumberGetTypeID() &&
+            CFNumberGetValue(layerVal, kCFNumberIntType, &layer) && layer > desktopIconLayer) {
+            return false;
+        }
+    }
+
+    auto systemWide = minfwm::CFRef<AXUIElementRef>::adopt(AXUIElementCreateSystemWide());
+    if (!systemWide) return false;
+
+    minfwm::CFRef<AXUIElementRef> element;
+    if (AXUIElementCopyElementAtPosition(systemWide.get(),
+                                         static_cast<float>(location.x),
+                                         static_cast<float>(location.y),
+                                         element.put()) != kAXErrorSuccess || !element) {
+        return false;
+    }
+
+    minfwm::CFRef<CFTypeRef> role;
+    if (AXUIElementCopyAttributeValue(element.get(), kAXRoleAttribute, role.put()) != kAXErrorSuccess ||
+        !role || CFGetTypeID(role.get()) != CFStringGetTypeID()) {
+        return false;
+    }
+    const auto roleStr = static_cast<CFStringRef>(role.get());
+    return CFStringCompare(roleStr, CFSTR("AXScrollArea"), 0) == kCFCompareEqualTo ||
+           CFStringCompare(roleStr, CFSTR("AXWindow"), 0) == kCFCompareEqualTo ||
+           CFStringCompare(roleStr, CFSTR("AXApplication"), 0) == kCFCompareEqualTo;
 }
 
 bool setCursorHidingInBackground(bool enabled) {
@@ -185,6 +295,10 @@ void InputInterceptor::stop() {
         m_mousePanDisplayId.reset();
     }
     m_panGesture.reset();
+    m_activePanButton.reset();
+    m_activePanModifiers.clear();
+    m_panIsDesktopDrag = false;
+    m_pendingDesktopDownEvent.reset();
     updateCursor(false, false, CGPointZero);
     if (m_cursorOverlay) {
         [m_cursorOverlay close];
@@ -272,7 +386,7 @@ void InputInterceptor::handleTrackpadPan(bool active, core::Point delta, float z
     if (startingGesture) {
         const ConfigSnapshot config = ConfigManager::instance().snapshot();
         const CGEventFlags currentFlags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
-        if (matchesModifierChord(currentFlags, config.dragEverywhereModifiers, config.superModifiers)) {
+        if (matchesAnyModifierChord(currentFlags, config.dragEverywhereModifiers, config.superModifiers)) {
             CGEventRef pointerEvent = CGEventCreate(nullptr);
             const CGPoint location = pointerEvent ? CGEventGetLocation(pointerEvent) : CGPointZero;
             if (pointerEvent) CFRelease(pointerEvent);
@@ -286,7 +400,7 @@ void InputInterceptor::handleTrackpadPan(bool active, core::Point delta, float z
     if (m_trackpadDragEverywhereActive) {
         const CGEventFlags currentFlags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
         const ConfigSnapshot config = ConfigManager::instance().snapshot();
-        if (matchesModifierChord(currentFlags, config.dragEverywhereModifiers, config.superModifiers)) {
+        if (matchesAnyModifierChord(currentFlags, config.dragEverywhereModifiers, config.superModifiers)) {
             m_trackpadDragPointer.x += delta.x;
             m_trackpadDragPointer.y += delta.y;
             wm.dragWindowTo(m_trackpadDragPointer);
@@ -496,6 +610,10 @@ CGEventRef InputInterceptor::eventTapCallback(CGEventTapProxy proxy, CGEventType
             interceptor->m_mousePanDisplayId.reset();
         }
         interceptor->m_panGesture.reset();
+        interceptor->m_activePanButton.reset();
+        interceptor->m_activePanModifiers.clear();
+        interceptor->m_panIsDesktopDrag = false;
+        interceptor->m_pendingDesktopDownEvent.reset();
         interceptor->updateCursor(false, false, CGPointZero);
         WindowManager::instance().setPanning(false);
         WindowManager::instance().endNativeInteraction();
@@ -526,13 +644,14 @@ CGEventRef InputInterceptor::eventTapCallback(CGEventTapProxy proxy, CGEventType
     }
 
     auto& wm = WindowManager::instance();
-    const auto dragEverywhereModifiers = ConfigManager::instance().snapshot().dragEverywhereModifiers;
-    const bool rewindOnFocus = ConfigManager::instance().snapshot().rewindOnFocus;
-    const bool usesSuperKey = type == kCGEventScrollWheel || type == kCGEventLeftMouseDown ||
-        type == kCGEventLeftMouseUp || type == kCGEventLeftMouseDragged || type == kCGEventMouseMoved || type == kCGEventFlagsChanged ||
-        type == kCGEventKeyDown;
-    const std::vector<std::string> superModifiers = usesSuperKey ?
-        ConfigManager::instance().snapshot().superModifiers : std::vector<std::string>{};
+    const ConfigSnapshot config = ConfigManager::instance().snapshot();
+    const bool rewindOnFocus = config.rewindOnFocus;
+    const bool mouseDown = type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown;
+    const bool mouseUp = type == kCGEventLeftMouseUp || type == kCGEventRightMouseUp || type == kCGEventOtherMouseUp;
+    const bool mouseDrag = type == kCGEventLeftMouseDragged || type == kCGEventRightMouseDragged || type == kCGEventOtherMouseDragged;
+    const bool usesSuperKey = type == kCGEventScrollWheel || mouseDown || mouseUp || mouseDrag ||
+        type == kCGEventMouseMoved || type == kCGEventFlagsChanged || type == kCGEventKeyDown;
+    const std::vector<std::string>& superModifiers = config.superModifiers;
     const CGEventFlags currentFlags = CGEventGetFlags(event);
     const bool zoomModifiers = usesSuperKey && superHeld(currentFlags, superModifiers);
     const CGPoint location = CGEventGetLocation(event);
@@ -593,12 +712,8 @@ CGEventRef InputInterceptor::eventTapCallback(CGEventTapProxy proxy, CGEventType
             }
         }
     }
-    const bool mouseDown = type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown;
-    const bool mouseUp = type == kCGEventLeftMouseUp || type == kCGEventRightMouseUp || type == kCGEventOtherMouseUp;
-    const bool mouseDrag = type == kCGEventLeftMouseDragged || type == kCGEventRightMouseDragged || type == kCGEventOtherMouseDragged;
-
-    if (type == kCGEventLeftMouseDown && matchesModifierChord(currentFlags, dragEverywhereModifiers,
-                                                               superModifiers) &&
+    if (type == kCGEventLeftMouseDown &&
+        matchesAnyModifierChord(currentFlags, config.dragEverywhereModifiers, superModifiers) &&
         wm.beginDragEverywhere(pointer)) {
         interceptor->m_dragEverywhereActive = true;
         interceptor->updateCursor(zoomModifiers, true, location);
@@ -606,11 +721,11 @@ CGEventRef InputInterceptor::eventTapCallback(CGEventTapProxy proxy, CGEventType
     }
     if (interceptor->m_dragEverywhereActive) {
         if (type == kCGEventLeftMouseDragged) {
-            if (matchesModifierChord(currentFlags, dragEverywhereModifiers, superModifiers)) {
+            if (matchesAnyModifierChord(currentFlags, config.dragEverywhereModifiers, superModifiers)) {
                 wm.dragWindowTo(pointer);
             }
             interceptor->updateCursor(zoomModifiers, zoomModifiers &&
-                matchesModifierChord(currentFlags, dragEverywhereModifiers, superModifiers), location);
+                matchesAnyModifierChord(currentFlags, config.dragEverywhereModifiers, superModifiers), location);
             return nullptr;
         }
         if (type == kCGEventLeftMouseUp) {
@@ -621,9 +736,63 @@ CGEventRef InputInterceptor::eventTapCallback(CGEventTapProxy proxy, CGEventType
         }
     }
 
-    if (mouseDown || mouseUp || mouseDrag) {
-        const auto button = CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
-        const uint64_t mask = button >= 0 && button < 64 ? uint64_t{1} << button : 0;
+    const int64_t mouseButton = (mouseDown || mouseUp || mouseDrag)
+        ? CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber) : -1;
+
+    if (interceptor->m_pendingDesktopDownEvent && mouseButton == 0 && (mouseDrag || mouseUp)) {
+        if (mouseDrag) {
+            const double dx = location.x - interceptor->m_pendingDesktopDragOrigin.x;
+            const double dy = location.y - interceptor->m_pendingDesktopDragOrigin.y;
+            if (std::hypot(dx, dy) < 4.0) return nullptr;
+
+            interceptor->m_pendingDesktopDownEvent.reset();
+            interceptor->m_activePanButton = 0;
+            interceptor->m_activePanModifiers.clear();
+            interceptor->m_panIsDesktopDrag = true;
+            interceptor->m_panGesture.handle(core::PanEvent::mouseDown, true,
+                                             interceptor->m_pendingDesktopDragDisplayId);
+            const core::Point totalDelta{static_cast<float>(dx), static_cast<float>(dy)};
+            const core::PanUpdate update = interceptor->m_panGesture.handle(
+                core::PanEvent::mouseDragged, true, 0, totalDelta);
+            if (interceptor->m_panGesture.isPanning()) interceptor->m_mousePanDisplayId = update.displayId;
+            wm.flushNativeInteractionForPan();
+            wm.setPanning(interceptor->m_panGesture.isPanning());
+            interceptor->updateCursor(true, true, location);
+            if (!wm.overviewReturning() && update.displayId && (update.delta.x != 0 || update.delta.y != 0)) {
+                if (Display* display = wm.displayById(*update.displayId)) {
+                    const float multiplier = config.mouseMovementMultiplier;
+                    wm.panCamera(*display, {update.delta.x * multiplier / display->state().scale(),
+                                            update.delta.y * multiplier / display->state().scale()});
+                }
+            }
+            return nullptr;
+        }
+        CFRef<CGEventRef> downEvent = std::move(interceptor->m_pendingDesktopDownEvent);
+        interceptor->m_pendingDesktopDownEvent.reset();
+        if (downEvent) CGEventTapPostEvent(proxy, downEvent.get());
+        return event;
+    }
+
+    const bool activePanEvent = (mouseDrag || mouseUp) && interceptor->m_activePanButton.has_value() &&
+        mouseButton == *interceptor->m_activePanButton;
+    bool startingShortcutPan = false;
+    std::vector<std::string> matchedPanModifiers;
+    if (mouseDown && !interceptor->m_activePanButton.has_value()) {
+        if (matchPanShortcut(mouseButton, currentFlags, config.panShortcuts, superModifiers, matchedPanModifiers)) {
+            startingShortcutPan = true;
+        } else if (mouseButton == 0 && config.dragDesktopToPan && !wm.overviewActive() &&
+                   (currentFlags & kModifierMask) == 0 &&
+                   !wm.isIgnoredDisplayAtPoint(pointer) &&
+                   isDesktopWallpaperAtPoint(location)) {
+            interceptor->m_pendingDesktopDownEvent = CFRef<CGEventRef>::adopt(CGEventCreateCopy(event));
+            interceptor->m_pendingDesktopDragOrigin = location;
+            interceptor->m_pendingDesktopDragDisplayId = wm.displayForPoint(pointer).id();
+            return nullptr;
+        }
+    }
+
+    if ((mouseDown || mouseUp || mouseDrag) && !activePanEvent && !startingShortcutPan) {
+        const uint64_t mask = mouseButton >= 0 && mouseButton < 64 ? uint64_t{1} << mouseButton : 0;
         if (interceptor->m_overviewButtons & mask) {
             if (mouseUp) interceptor->m_overviewButtons &= ~mask;
             return nullptr;
@@ -645,66 +814,94 @@ CGEventRef InputInterceptor::eventTapCallback(CGEventTapProxy proxy, CGEventType
         }
     }
 
-    if (type == kCGEventLeftMouseDown || type == kCGEventLeftMouseUp ||
-        type == kCGEventLeftMouseDragged || type == kCGEventFlagsChanged) {
-        const CGEventFlags flags = CGEventGetFlags(event);
-        const bool modifiersHeld = superHeld(flags, superModifiers);
-        const core::PanEvent panEvent = type == kCGEventLeftMouseDown ? core::PanEvent::mouseDown :
-            type == kCGEventLeftMouseUp ? core::PanEvent::mouseUp :
-            type == kCGEventLeftMouseDragged ? core::PanEvent::mouseDragged : core::PanEvent::modifiersChanged;
-        int64_t displayId = 0;
-        if (type == kCGEventLeftMouseDown && modifiersHeld) {
-            const CGPoint point = CGEventGetLocation(event);
-            if (!wm.isIgnoredDisplayAtPoint({static_cast<float>(point.x), static_cast<float>(point.y)})) {
-                displayId = wm.displayForPoint({static_cast<float>(point.x), static_cast<float>(point.y)}).id();
+    if (startingShortcutPan || activePanEvent || type == kCGEventFlagsChanged) {
+        bool modifiersHeld = zoomModifiers;
+        if (startingShortcutPan) {
+            interceptor->m_activePanButton = mouseButton;
+            interceptor->m_activePanModifiers = std::move(matchedPanModifiers);
+            interceptor->m_panIsDesktopDrag = false;
+            modifiersHeld = true;
+        } else if (interceptor->m_activePanButton.has_value()) {
+            if (interceptor->m_panIsDesktopDrag || interceptor->m_activePanModifiers.empty()) {
+                modifiersHeld = true;
+            } else {
+                modifiersHeld = matchesModifierChord(currentFlags, interceptor->m_activePanModifiers, superModifiers);
             }
         }
-        core::Point delta;
-        if (type == kCGEventLeftMouseDragged) {
-            delta = {static_cast<float>(CGEventGetIntegerValueField(event, kCGMouseEventDeltaX)),
-                     static_cast<float>(CGEventGetIntegerValueField(event, kCGMouseEventDeltaY))};
-        }
-        const bool wasPanning = interceptor->m_panGesture.isPanning();
-        const core::PanUpdate update = interceptor->m_panGesture.handle(panEvent, modifiersHeld, displayId, delta);
-        if (interceptor->m_panGesture.isPanning()) interceptor->m_mousePanDisplayId = update.displayId;
-        if (wasPanning && !interceptor->m_panGesture.isPanning()) {
-            if (interceptor->m_mousePanDisplayId) {
-                if (Display* display = wm.displayById(*interceptor->m_mousePanDisplayId)) {
-                    wm.finishCameraPan(*display);
+
+        const bool handlePanState = startingShortcutPan || activePanEvent ||
+            (type == kCGEventFlagsChanged && interceptor->m_activePanButton.has_value() &&
+             !interceptor->m_panIsDesktopDrag && !interceptor->m_activePanModifiers.empty());
+
+        bool consumed = false;
+        if (handlePanState) {
+            const core::PanEvent panEvent = mouseDown ? core::PanEvent::mouseDown :
+                mouseUp ? core::PanEvent::mouseUp :
+                mouseDrag ? core::PanEvent::mouseDragged : core::PanEvent::modifiersChanged;
+            int64_t displayId = 0;
+            if (mouseDown && modifiersHeld && !wm.isIgnoredDisplayAtPoint(pointer)) {
+                displayId = wm.displayForPoint(pointer).id();
+            }
+            core::Point delta;
+            if (mouseDrag) {
+                delta = {static_cast<float>(CGEventGetIntegerValueField(event, kCGMouseEventDeltaX)),
+                         static_cast<float>(CGEventGetIntegerValueField(event, kCGMouseEventDeltaY))};
+            }
+            const bool wasPanning = interceptor->m_panGesture.isPanning();
+            const core::PanUpdate update = interceptor->m_panGesture.handle(panEvent, modifiersHeld, displayId, delta);
+            if (interceptor->m_panGesture.isPanning()) interceptor->m_mousePanDisplayId = update.displayId;
+            if (wasPanning && !interceptor->m_panGesture.isPanning()) {
+                if (interceptor->m_mousePanDisplayId) {
+                    if (Display* display = wm.displayById(*interceptor->m_mousePanDisplayId)) {
+                        wm.finishCameraPan(*display);
+                    }
+                }
+                interceptor->m_mousePanDisplayId.reset();
+            }
+            if (mouseUp) {
+                interceptor->m_activePanButton.reset();
+                interceptor->m_activePanModifiers.clear();
+                interceptor->m_panIsDesktopDrag = false;
+            }
+            wm.setPanning(interceptor->m_panGesture.isPanning());
+            if (!wm.overviewReturning() && update.displayId && (update.delta.x != 0 || update.delta.y != 0)) {
+                if (Display* display = wm.displayById(*update.displayId)) {
+                    const float multiplier = config.mouseMovementMultiplier;
+                    wm.panCamera(*display, {update.delta.x * multiplier / display->state().scale(),
+                                            update.delta.y * multiplier / display->state().scale()});
                 }
             }
-            interceptor->m_mousePanDisplayId.reset();
+            consumed = update.consume;
         }
+
         if (type == kCGEventLeftMouseDown) {
-            if (update.consume) wm.flushNativeInteractionForPan();
+            if (consumed) wm.flushNativeInteractionForPan();
             else {
-                const CGPoint point = CGEventGetLocation(event);
                 const auto target = CGEventGetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent);
-                wm.beginNativeInteraction({static_cast<float>(point.x), static_cast<float>(point.y)},
+                wm.beginNativeInteraction(pointer,
                     target > 0 && target <= std::numeric_limits<uint32_t>::max() ? static_cast<uint32_t>(target) : 0);
             }
         } else if (type == kCGEventLeftMouseDragged) {
-            if (update.consume) {
-                wm.flushNativeInteractionForPan();
-            } else {
-                wm.noteNativeDrag(pointer);
-            }
-        } else if (type == kCGEventLeftMouseUp && !update.consume) {
+            if (consumed) wm.flushNativeInteractionForPan();
+            else wm.noteNativeDrag(pointer);
+        } else if (type == kCGEventLeftMouseUp && !consumed) {
             wm.endNativeInteraction(pointer);
         }
-        wm.setPanning(interceptor->m_panGesture.isPanning());
-        const bool draggingCursor = type == kCGEventLeftMouseDragged ? interceptor->m_panGesture.isPanning() :
-            (type != kCGEventLeftMouseDown && type != kCGEventLeftMouseUp &&
-             interceptor->m_closedHandCursorActive && interceptor->m_panGesture.isPanning());
-        interceptor->updateCursor(modifiersHeld, draggingCursor, location);
-        if (!wm.overviewReturning() && update.displayId && (update.delta.x != 0 || update.delta.y != 0)) {
-            if (Display* display = wm.displayById(*update.displayId)) {
-                const float multiplier = ConfigManager::instance().snapshot().mouseMovementMultiplier;
-                wm.panCamera(*display, {update.delta.x * multiplier / display->state().scale(),
-                                        update.delta.y * multiplier / display->state().scale()});
-            }
-        }
-        if (update.consume || (wm.overviewActive() && rewindOnFocus && type != kCGEventFlagsChanged)) return nullptr;
+
+        const bool cursorActive = zoomModifiers || interceptor->m_panGesture.isPanning();
+        const bool draggingCursor = mouseDrag ? interceptor->m_panGesture.isPanning() :
+            (!mouseDown && !mouseUp && interceptor->m_closedHandCursorActive && interceptor->m_panGesture.isPanning());
+        interceptor->updateCursor(cursorActive, draggingCursor, location);
+
+        if (consumed || (wm.overviewActive() && rewindOnFocus && type != kCGEventFlagsChanged)) return nullptr;
+    } else if (type == kCGEventLeftMouseDown) {
+        const auto target = CGEventGetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent);
+        wm.beginNativeInteraction(pointer,
+            target > 0 && target <= std::numeric_limits<uint32_t>::max() ? static_cast<uint32_t>(target) : 0);
+    } else if (type == kCGEventLeftMouseDragged) {
+        wm.noteNativeDrag(pointer);
+    } else if (type == kCGEventLeftMouseUp) {
+        wm.endNativeInteraction(pointer);
     }
 
     if (type == kCGEventMouseMoved) {
@@ -715,24 +912,18 @@ CGEventRef InputInterceptor::eventTapCallback(CGEventTapProxy proxy, CGEventType
     if (type == kCGEventKeyDown) {
         CGEventFlags flags = CGEventGetFlags(event);
         int64_t keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-        const ConfigSnapshot config = ConfigManager::instance().snapshot();
-        const bool exactSuperChord = superHeld(flags, superModifiers) &&
-            !hasUnconfiguredPinModifier(flags, superModifiers);
         const bool repeating = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
 
-        std::vector<std::string> temporaryFullscreenModifiers = config.temporarilyFullscreen;
-        const int64_t temporaryFullscreenKey = keyCodeForShortcut(temporaryFullscreenModifiers);
-        if (temporaryFullscreenModifiers.size() > 1) temporaryFullscreenModifiers.pop_back();
-        if (keycode == temporaryFullscreenKey && matchesModifierChord(flags, temporaryFullscreenModifiers, superModifiers)) {
+        if (matchesKeyShortcut(keycode, flags, config.temporarilyFullscreen, superModifiers)) {
             if (!repeating) (void)wm.toggleTemporaryFullscreen();
             return nullptr;
         }
 
-        if (exactSuperChord && !repeating && keycode == keyCodeForShortcut(config.centerCameraToFocus)) {
+        if (!repeating && matchesKeyShortcut(keycode, flags, config.centerCameraToFocus, superModifiers)) {
             wm.centerCameraToFocusedWindow();
             return nullptr;
         }
-        if (exactSuperChord && !repeating && keycode == keyCodeForShortcut(config.centerFocusToCamera)) {
+        if (!repeating && matchesKeyShortcut(keycode, flags, config.centerFocusToCamera, superModifiers)) {
             wm.centerFocusedWindowToCamera();
             return nullptr;
         }
@@ -751,17 +942,15 @@ CGEventRef InputInterceptor::eventTapCallback(CGEventTapProxy proxy, CGEventType
         else if (keycode == 28) index = 8;
         else if (keycode == 25) index = 9;
 
-        if (index != -1 && matchesModifierChord(flags, config.bookmarksAddModifiers, superModifiers)) {
-            const CGPoint point = CGEventGetLocation(event);
-            if (wm.isIgnoredDisplayAtPoint({static_cast<float>(point.x), static_cast<float>(point.y)})) return event;
-            Display& display = wm.displayForPoint({static_cast<float>(point.x), static_cast<float>(point.y)});
+        if (index != -1 && matchesAnyModifierChord(flags, config.bookmarksAddModifiers, superModifiers)) {
+            if (wm.isIgnoredDisplayAtPoint(pointer)) return event;
+            Display& display = wm.displayForPoint(pointer);
             wm.saveBookmark(display, index);
             return nullptr;
         }
-        if (index != -1 && matchesModifierChord(flags, config.bookmarksGotoModifiers, superModifiers)) {
-            const CGPoint point = CGEventGetLocation(event);
-            if (wm.isIgnoredDisplayAtPoint({static_cast<float>(point.x), static_cast<float>(point.y)})) return event;
-            Display& display = wm.displayForPoint({static_cast<float>(point.x), static_cast<float>(point.y)});
+        if (index != -1 && matchesAnyModifierChord(flags, config.bookmarksGotoModifiers, superModifiers)) {
+            if (wm.isIgnoredDisplayAtPoint(pointer)) return event;
+            Display& display = wm.displayForPoint(pointer);
             wm.loadBookmark(display, index);
             return NULL;
         }

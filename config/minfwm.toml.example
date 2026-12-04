@@ -10,6 +10,7 @@
 # rewind-on-focus = true
 # overview-previews = true
 # center-on-cmd-tab = true
+# camera.drag-desktop-to-pan = false
 # zoomed-esc-center = "screen"
 # camera.mouse-movement-multiplier = 1.0
 # camera.trackpad-movement-multiplier = 1.0
@@ -47,6 +48,8 @@ zoomed-esc-center = "screen"
 [camera]
 # Center the camera on the active app's focused window after Cmd+Tab.
 center-on-cmd-tab = true
+# Drag empty desktop wallpaper with the left mouse button to pan the camera.
+drag-desktop-to-pan = false
 # Scale camera panning relative to cursor movement. 2.0 is twice as fast; 0.5 is half speed.
 mouse-movement-multiplier = 1.0
 # Scale camera panning while moving three fingers on the trackpad.
@@ -91,9 +94,10 @@ speed = 1.0
 # Super+F centers the camera on the focused window; Super+S centers the window in the camera.
 # Super+Ctrl+F temporarily expands the window to fill display (macOS 15+ native Fill).
 super = ["Cmd", "Alt"]
-center-camera-to-focus = ["Super", "F"]
-center-focus-to-camera = ["Super", "S"]
-temporarily-fullscreen = ["Super", "Ctrl", "F"]
-drag-everywhere = ["Super", "Ctrl"]
-bookmarks-add = ["Super"]
-bookmarks-goto = ["Super", "Shift"]
+pan = [["Super", "LMB"]]
+center-camera-to-focus = [["Super", "F"]]
+center-focus-to-camera = [["Super", "S"]]
+temporarily-fullscreen = [["Super", "Ctrl", "F"]]
+drag-everywhere = [["Super", "Ctrl"]]
+bookmarks-add = [["Super"]]
+bookmarks-goto = [["Super", "Shift"]]

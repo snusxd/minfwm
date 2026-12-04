@@ -14,6 +14,7 @@ struct ConfigSnapshot {
     bool rewindOnFocus = true;
     bool overviewPreviews = true;
     bool centerOnCmdTab = true;
+    bool dragDesktopToPan = false;
     bool animationsEnabled = true;
     bool snapEnabled = true;
     float snapThreshold = 32.0f;
@@ -32,12 +33,13 @@ struct ConfigSnapshot {
     std::string spawnBehavior = "center";
     bool pinsAlwaysOnTop = true;
     std::vector<std::string> superModifiers = {"Cmd", "Alt"};
-    std::vector<std::string> centerCameraToFocus = {"Super", "F"};
-    std::vector<std::string> centerFocusToCamera = {"Super", "S"};
-    std::vector<std::string> temporarilyFullscreen = {"Super", "Ctrl", "F"};
-    std::vector<std::string> dragEverywhereModifiers = {"Super", "Ctrl"};
-    std::vector<std::string> bookmarksAddModifiers = {"Super"};
-    std::vector<std::string> bookmarksGotoModifiers = {"Super", "Shift"};
+    std::vector<std::vector<std::string>> panShortcuts = {{"Super", "LMB"}};
+    std::vector<std::vector<std::string>> centerCameraToFocus = {{"Super", "F"}};
+    std::vector<std::vector<std::string>> centerFocusToCamera = {{"Super", "S"}};
+    std::vector<std::vector<std::string>> temporarilyFullscreen = {{"Super", "Ctrl", "F"}};
+    std::vector<std::vector<std::string>> dragEverywhereModifiers = {{"Super", "Ctrl"}};
+    std::vector<std::vector<std::string>> bookmarksAddModifiers = {{"Super"}};
+    std::vector<std::vector<std::string>> bookmarksGotoModifiers = {{"Super", "Shift"}};
     bool bookmarksSaveFocus = true;
 };
 

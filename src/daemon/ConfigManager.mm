@@ -239,87 +239,122 @@ bool readSuperKey(const TomlTable* table, std::vector<std::string>& out, std::st
     return true;
 }
 
-bool readShortcut(const TomlTable* table, std::string_view name,
-                  std::vector<std::string>& out, std::string& error) {
-    if (!table) return true;
-    const TomlNode* node = table->get(name);
-    if (!node) return true;
-    const toml::array* values = node->as_array();
-    if (!values || values->size() != 2) {
-        error = "keybinds." + std::string(name) + " must be [\"Super\", \"A-Z\"]";
-        return false;
-    }
-    const auto modifier = (*values)[0].value<std::string>();
-    const auto key = (*values)[1].value<std::string>();
-    if (!modifier || *modifier != "Super" || !key || key->size() != 1 ||
-        (*key)[0] < 'A' || (*key)[0] > 'Z') {
-        error = "keybinds." + std::string(name) + " must be [\"Super\", \"A-Z\"]";
-        return false;
-    }
-    out = {*modifier, *key};
-    return true;
+enum class ShortcutKind {
+    key,
+    modifiers,
+    mousePan,
+};
+
+bool isModifierToken(std::string_view token) {
+    return token == "Super" || token == "Cmd" || token == "Alt" ||
+           token == "Shift" || token == "Ctrl";
 }
 
-bool readKeybind(const TomlTable* table, std::string_view name,
-                 std::vector<std::string>& out, std::string& error) {
-    if (!table) return true;
-    const TomlNode* node = table->get(name);
-    if (!node) return true;
-    const toml::array* values = node->as_array();
-    if (!values || values->size() < 2) {
-        error = "keybinds." + std::string(name) + " must be [modifiers..., \"A-Z\"]";
+bool isMouseButtonToken(std::string_view token) {
+    if (token == "LMB" || token == "RMB" || token == "MMB") return true;
+    if (token.size() < 3 || token.substr(0, 2) != "MB") return false;
+    const std::string_view digits = token.substr(2);
+    if (digits[0] < '1' || digits[0] > '9') return false;
+    int value = 0;
+    for (char ch : digits) {
+        if (ch < '0' || ch > '9') return false;
+        value = value * 10 + (ch - '0');
+        if (value > 32) return false;
+    }
+    return value >= 4 && value <= 32;
+}
+
+bool parseSingleShortcut(const toml::array& values, std::string_view name, ShortcutKind kind,
+                         std::vector<std::string>& out, std::string& error) {
+    const std::size_t minSize = kind == ShortcutKind::key ? 2 : 1;
+    if (values.size() < minSize) {
+        error = "keybinds." + std::string(name) + " shortcut is missing required tokens";
         return false;
     }
 
     std::vector<std::string> parsed;
-    parsed.reserve(values->size());
-    for (std::size_t i = 0; i + 1 < values->size(); ++i) {
-        const auto modifier = (*values)[i].value<std::string>();
-        if (!modifier || (*modifier != "Super" && *modifier != "Cmd" && *modifier != "Alt" &&
-                          *modifier != "Shift" && *modifier != "Ctrl") ||
+    parsed.reserve(values.size());
+    const std::size_t modEnd = kind == ShortcutKind::modifiers ? values.size() : values.size() - 1;
+    for (std::size_t i = 0; i < modEnd; ++i) {
+        const auto modifier = values[i].value<std::string>();
+        if (!modifier || !isModifierToken(*modifier) ||
             std::find(parsed.begin(), parsed.end(), *modifier) != parsed.end()) {
-            error = "keybinds." + std::string(name) +
-                " must contain unique Super, Cmd, Alt, Shift, or Ctrl modifiers followed by A-Z";
-            return false;
-        }
-        parsed.push_back(*modifier);
-    }
-    const auto key = (*values)[values->size() - 1].value<std::string>();
-    if (!key || key->size() != 1 || (*key)[0] < 'A' || (*key)[0] > 'Z') {
-        error = "keybinds." + std::string(name) + " must end with an uppercase A-Z key";
-        return false;
-    }
-    parsed.push_back(*key);
-    out = std::move(parsed);
-    return true;
-}
-
-bool readBookmarkModifiers(const TomlTable* table, std::string_view name,
-                           std::vector<std::string>& out, std::string& error) {
-    if (!table) return true;
-    const TomlNode* node = table->get(name);
-    if (!node) return true;
-    const toml::array* values = node->as_array();
-    if (!values || values->empty()) {
-        error = "keybinds." + std::string(name) + " must be a non-empty array of modifier names";
-        return false;
-    }
-
-    std::vector<std::string> parsed;
-    parsed.reserve(values->size());
-    for (const TomlNode& item : *values) {
-        const auto value = item.value<std::string>();
-        if (!value || (*value != "Super" && *value != "Cmd" && *value != "Alt" &&
-                       *value != "Shift" && *value != "Ctrl") ||
-            std::find(parsed.begin(), parsed.end(), *value) != parsed.end()) {
             error = "keybinds." + std::string(name) +
                 " must contain unique Super, Cmd, Alt, Shift, or Ctrl modifiers";
             return false;
         }
-        parsed.push_back(*value);
+        parsed.push_back(*modifier);
     }
+
+    if (kind == ShortcutKind::key) {
+        const auto key = values[values.size() - 1].value<std::string>();
+        if (!key || key->size() != 1 || (*key)[0] < 'A' || (*key)[0] > 'Z') {
+            error = "keybinds." + std::string(name) + " must end with an uppercase A-Z key";
+            return false;
+        }
+        parsed.push_back(*key);
+    } else if (kind == ShortcutKind::mousePan) {
+        const auto button = values[values.size() - 1].value<std::string>();
+        if (!button || !isMouseButtonToken(*button)) {
+            error = "keybinds." + std::string(name) +
+                " must end with LMB, RMB, MMB, or MB4..MB32";
+            return false;
+        }
+        parsed.push_back(*button);
+    }
+
     out = std::move(parsed);
     return true;
+}
+
+bool readShortcutList(const TomlTable* table, std::string_view name, ShortcutKind kind,
+                      std::vector<std::vector<std::string>>& out, std::string& error) {
+    if (!table) return true;
+    const TomlNode* node = table->get(name);
+    if (!node) return true;
+    const toml::array* values = node->as_array();
+    if (!values) {
+        error = "keybinds." + std::string(name) + " must be an array";
+        return false;
+    }
+    if (values->empty()) {
+        out.clear();
+        return true;
+    }
+
+    const TomlNode& first = (*values)[0];
+    if (first.is_string()) {
+        for (const TomlNode& item : *values) {
+            if (!item.is_string()) {
+                error = "keybinds." + std::string(name) + " cannot mix strings and arrays";
+                return false;
+            }
+        }
+        std::vector<std::string> single;
+        if (!parseSingleShortcut(*values, name, kind, single, error)) return false;
+        out = {std::move(single)};
+        return true;
+    }
+
+    if (first.is_array()) {
+        std::vector<std::vector<std::string>> parsed;
+        parsed.reserve(values->size());
+        for (const TomlNode& item : *values) {
+            const toml::array* sub = item.as_array();
+            if (!sub) {
+                error = "keybinds." + std::string(name) + " cannot mix arrays and non-arrays";
+                return false;
+            }
+            std::vector<std::string> single;
+            if (!parseSingleShortcut(*sub, name, kind, single, error)) return false;
+            parsed.push_back(std::move(single));
+        }
+        out = std::move(parsed);
+        return true;
+    }
+
+    error = "keybinds." + std::string(name) + " must be a shortcut array or list of shortcut arrays";
+    return false;
 }
 
 unsigned bookmarkModifierMask(const std::vector<std::string>& modifiers,
@@ -427,14 +462,15 @@ bool readConfig(const TomlTable& root, minfwm::ConfigSnapshot& candidate, std::s
     if (window && !rejectUnknownKeys(*window, "window", {"enable-window-shadows", "overscan-buffer-px", "whitelist", "spawn-behavior"}, error)) return false;
     if (zoom && !rejectUnknownKeys(*zoom, "zoom", {"invert-zoom-scroll-direction", "track-invert-zoom-direction",
                                                      "zoomed-esc-center", "rewind-on-focus", "overview-previews"}, error)) return false;
-    if (camera && !rejectUnknownKeys(*camera, "camera", {"center-on-cmd-tab", "mouse-movement-multiplier",
+    if (camera && !rejectUnknownKeys(*camera, "camera", {"center-on-cmd-tab", "drag-desktop-to-pan",
+                                                           "mouse-movement-multiplier",
                                                            "trackpad-movement-multiplier", "trackpad-invert-x",
                                                            "trackpad-invert-y"}, error)) return false;
     if (snap && !rejectUnknownKeys(*snap, "snap", {"enable", "threshold",
                                                    "horizontal-tuning", "vertical-tuning"}, error)) return false;
     if (display && !rejectUnknownKeys(*display, "display", {"multi-display-mode", "ignored-displays"}, error)) return false;
     if (keybinds && !rejectUnknownKeys(*keybinds, "keybinds",
-                                       {"super", "center-camera-to-focus", "center-focus-to-camera",
+                                       {"super", "pan", "center-camera-to-focus", "center-focus-to-camera",
                                         "temporarily-fullscreen",
                                         "drag-everywhere", "bookmarks-add", "bookmarks-goto"}, error)) return false;
     if (pins && !rejectUnknownKeys(*pins, "pins", {"always-on-top"}, error)) return false;
@@ -447,6 +483,7 @@ bool readConfig(const TomlTable& root, minfwm::ConfigSnapshot& candidate, std::s
         !readBool(root, zoom, "rewind-on-focus", candidate.rewindOnFocus, error) ||
         !readBool(root, zoom, "overview-previews", candidate.overviewPreviews, error) ||
         !readBool(root, camera, "center-on-cmd-tab", candidate.centerOnCmdTab, error) ||
+        !readBool(root, camera, "drag-desktop-to-pan", candidate.dragDesktopToPan, error) ||
         !readBool(root, snap, "enable", candidate.snapEnabled, error) ||
         !readSnapThreshold(snap, candidate.snapThreshold, error) ||
         !readSnapTuning(snap, "horizontal-tuning", "left", "right", candidate.snapHorizontalTuning, error) ||
@@ -466,19 +503,24 @@ bool readConfig(const TomlTable& root, minfwm::ConfigSnapshot& candidate, std::s
         !readBool(root, animations, "enable", candidate.animationsEnabled, error) ||
         !readAnimationSpeed(animations, candidate.animationSpeed, error) ||
         !readSuperKey(keybinds, candidate.superModifiers, error) ||
-        !readShortcut(keybinds, "center-camera-to-focus", candidate.centerCameraToFocus, error) ||
-        !readShortcut(keybinds, "center-focus-to-camera", candidate.centerFocusToCamera, error) ||
-        !readKeybind(keybinds, "temporarily-fullscreen", candidate.temporarilyFullscreen, error) ||
-        !readBookmarkModifiers(keybinds, "drag-everywhere", candidate.dragEverywhereModifiers, error) ||
-        !readBookmarkModifiers(keybinds, "bookmarks-add", candidate.bookmarksAddModifiers, error) ||
-        !readBookmarkModifiers(keybinds, "bookmarks-goto", candidate.bookmarksGotoModifiers, error)) {
+        !readShortcutList(keybinds, "pan", ShortcutKind::mousePan, candidate.panShortcuts, error) ||
+        !readShortcutList(keybinds, "center-camera-to-focus", ShortcutKind::key, candidate.centerCameraToFocus, error) ||
+        !readShortcutList(keybinds, "center-focus-to-camera", ShortcutKind::key, candidate.centerFocusToCamera, error) ||
+        !readShortcutList(keybinds, "temporarily-fullscreen", ShortcutKind::key, candidate.temporarilyFullscreen, error) ||
+        !readShortcutList(keybinds, "drag-everywhere", ShortcutKind::modifiers, candidate.dragEverywhereModifiers, error) ||
+        !readShortcutList(keybinds, "bookmarks-add", ShortcutKind::modifiers, candidate.bookmarksAddModifiers, error) ||
+        !readShortcutList(keybinds, "bookmarks-goto", ShortcutKind::modifiers, candidate.bookmarksGotoModifiers, error)) {
         return false;
     }
 
-    if (bookmarkModifierMask(candidate.bookmarksAddModifiers, candidate.superModifiers) ==
-        bookmarkModifierMask(candidate.bookmarksGotoModifiers, candidate.superModifiers)) {
-        error = "keybinds.bookmarks-add and keybinds.bookmarks-goto must resolve to different modifier chords";
-        return false;
+    for (const auto& addChord : candidate.bookmarksAddModifiers) {
+        const unsigned addMask = bookmarkModifierMask(addChord, candidate.superModifiers);
+        for (const auto& gotoChord : candidate.bookmarksGotoModifiers) {
+            if (addMask == bookmarkModifierMask(gotoChord, candidate.superModifiers)) {
+                error = "keybinds.bookmarks-add and keybinds.bookmarks-goto must resolve to different modifier chords";
+                return false;
+            }
+        }
     }
 
     if (candidate.zoomedEscCenter != "screen" && candidate.zoomedEscCenter != "mouse" && candidate.zoomedEscCenter != "focus") {

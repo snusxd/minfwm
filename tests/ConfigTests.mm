@@ -179,19 +179,106 @@ int main() {
            "malformed TOML is rejected");
     expect(minfwm::ConfigManager::parseText("[keybinds]\n", parsed, error),
            "document-only keybind category is accepted empty");
-    expect(parsed.temporarilyFullscreen == std::vector<std::string>({"Super", "Ctrl", "F"}),
+    expect(parsed.temporarilyFullscreen == std::vector<std::vector<std::string>>({{"Super", "Ctrl", "F"}}),
            "temporary fullscreen shortcut defaults to Super Ctrl F");
     expect(minfwm::ConfigManager::parseText(
                "[keybinds]\ntemporarily-fullscreen = [\"Super\", \"Shift\", \"M\"]\n", parsed, error) &&
-           parsed.temporarilyFullscreen == std::vector<std::string>({"Super", "Shift", "M"}),
-           "temporary fullscreen shortcut can be remapped");
+           parsed.temporarilyFullscreen == std::vector<std::vector<std::string>>({{"Super", "Shift", "M"}}),
+           "temporary fullscreen single-shortcut backwards compatibility works");
     const auto customShortcut = parsed.temporarilyFullscreen;
     expect(!minfwm::ConfigManager::parseText(
                "[keybinds]\ntemporarily-fullscreen = [\"Super\", \"Super\", \"M\"]\n", parsed, error) &&
            parsed.temporarilyFullscreen == customShortcut,
            "duplicate temporary fullscreen modifiers are rejected without mutating output");
     expect(!minfwm::ConfigManager::parseText("[keybinds]\npan = \"cmd+option\"\n", parsed, error),
+           "string pan keybind is rejected");
+    expect(!minfwm::ConfigManager::parseText("[keybinds]\nunknown-action = [\"Super\", \"X\"]\n", parsed, error),
            "undocumented configurable keybinds are rejected");
+
+    // drag-desktop-to-pan tests
+    minfwm::ConfigSnapshot desktopPanConfig;
+    expect(!desktopPanConfig.dragDesktopToPan, "drag-desktop-to-pan defaults to false");
+    expect(minfwm::ConfigManager::parseText("[camera]\ndrag-desktop-to-pan = true\n", desktopPanConfig, error) &&
+           desktopPanConfig.dragDesktopToPan,
+           "drag-desktop-to-pan can be enabled");
+    expect(!minfwm::ConfigManager::parseText("[camera]\ndrag-desktop-to-pan = \"true\"\n", desktopPanConfig, error) &&
+           desktopPanConfig.dragDesktopToPan,
+           "invalid drag-desktop-to-pan preserves previous snapshot");
+
+    // pan keybind tests
+    minfwm::ConfigSnapshot panConfig;
+    expect(panConfig.panShortcuts == std::vector<std::vector<std::string>>({{"Super", "LMB"}}),
+           "pan defaults to Super LMB");
+    expect(minfwm::ConfigManager::parseText("[keybinds]\npan = [\"MMB\"]\n", panConfig, error) &&
+           panConfig.panShortcuts == std::vector<std::vector<std::string>>({{"MMB"}}),
+           "pan accepts single-shortcut with zero modifiers");
+    expect(minfwm::ConfigManager::parseText(
+               "[keybinds]\npan = [[\"Super\", \"LMB\"], [\"MMB\"], [\"Alt\", \"MB4\"], [\"Ctrl\", \"MB32\"]]\n",
+               panConfig, error) &&
+           panConfig.panShortcuts == std::vector<std::vector<std::string>>({
+               {"Super", "LMB"}, {"MMB"}, {"Alt", "MB4"}, {"Ctrl", "MB32"}}),
+           "pan accepts multi-shortcut arrays with LMB/MMB/MB4..MB32");
+    expect(minfwm::ConfigManager::parseText("[keybinds]\npan = []\n", panConfig, error) &&
+           panConfig.panShortcuts.empty(),
+           "pan accepts empty array to unbind");
+    for (const char* invalidPan : {
+             "[keybinds]\npan = [\"Super\"]\n",
+             "[keybinds]\npan = [\"MB0\"]\n",
+             "[keybinds]\npan = [\"MB3\"]\n",
+             "[keybinds]\npan = [\"MB33\"]\n",
+             "[keybinds]\npan = [\"MB04\"]\n",
+             "[keybinds]\npan = [\"Super\", \"F\"]\n",
+             "[keybinds]\npan = [[]]\n"}) {
+        expect(!minfwm::ConfigManager::parseText(invalidPan, panConfig, error) &&
+               panConfig.panShortcuts.empty(),
+               "invalid pan keybind is rejected without mutating snapshot");
+    }
+
+    // Multi-shortcut, empty, and mixed-array tests for remaining keybinds
+    minfwm::ConfigSnapshot multiConfig;
+    expect(minfwm::ConfigManager::parseText(
+               "[keybinds]\n"
+               "center-camera-to-focus = [[\"Super\", \"F\"], [\"Alt\", \"F\"]]\n"
+               "center-focus-to-camera = [\"Ctrl\", \"S\"]\n"
+               "temporarily-fullscreen = []\n"
+               "drag-everywhere = [[\"Super\", \"Ctrl\"], [\"Alt\", \"Shift\"]]\n"
+               "bookmarks-add = [[\"Super\"]]\n"
+               "bookmarks-goto = [[\"Super\", \"Shift\"], [\"Ctrl\", \"Shift\"]]\n",
+               multiConfig, error),
+           "multi-shortcut, single-shortcut, and empty arrays parse for all keybind actions");
+    expect(multiConfig.centerCameraToFocus == std::vector<std::vector<std::string>>({{"Super", "F"}, {"Alt", "F"}}),
+           "center-camera-to-focus stores multi-shortcut array");
+    expect(multiConfig.centerFocusToCamera == std::vector<std::vector<std::string>>({{"Ctrl", "S"}}),
+           "center-focus-to-camera normalizes single-shortcut array");
+    expect(multiConfig.temporarilyFullscreen.empty(),
+           "temporarily-fullscreen accepts empty array");
+    expect(multiConfig.dragEverywhereModifiers == std::vector<std::vector<std::string>>({{"Super", "Ctrl"}, {"Alt", "Shift"}}),
+           "drag-everywhere stores multi-shortcut array");
+
+    for (const char* mixed : {
+             "[keybinds]\ncenter-camera-to-focus = [[\"Super\", \"F\"], \"Alt\"]\n",
+             "[keybinds]\npan = [\"Super\", [\"LMB\"]]\n",
+             "[keybinds]\ndrag-everywhere = [[\"Super\"], \"Ctrl\"]\n",
+             "[keybinds]\nbookmarks-add = [\"Super\", [\"Alt\"]]\n"}) {
+        expect(!minfwm::ConfigManager::parseText(mixed, multiConfig, error),
+               "mixed string/array keybinds are rejected");
+    }
+
+    // Bookmark modifier overlap rejection across multi-shortcut lists
+    expect(!minfwm::ConfigManager::parseText(
+               "[keybinds]\n"
+               "super = [\"Cmd\", \"Alt\"]\n"
+               "bookmarks-add = [[\"Super\"], [\"Ctrl\"]]\n"
+               "bookmarks-goto = [[\"Super\", \"Shift\"], [\"Cmd\", \"Alt\"]]\n",
+               multiConfig, error),
+           "bookmark modifier overlap across multi-shortcut lists is rejected");
+    expect(minfwm::ConfigManager::parseText(
+               "[keybinds]\n"
+               "bookmarks-add = []\n"
+               "bookmarks-goto = [[\"Super\", \"Shift\"]]\n",
+               multiConfig, error) &&
+           multiConfig.bookmarksAddModifiers.empty(),
+           "empty bookmarks-add does not conflict with bookmarks-goto");
 
     return failures == 0 ? 0 : 1;
 }

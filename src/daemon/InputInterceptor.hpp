@@ -8,6 +8,9 @@
 #include <bitset>
 #include <atomic>
 #include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
 @class NSPanel;
 @class NSImageView;
@@ -39,6 +42,12 @@ private:
     CFRef<CFRunLoopSourceRef> m_scrollRunLoopSource;
     core::PanGesture m_panGesture;
     std::optional<std::int64_t> m_mousePanDisplayId;
+    std::optional<int64_t> m_activePanButton;
+    std::vector<std::string> m_activePanModifiers;
+    bool m_panIsDesktopDrag = false;
+    CFRef<CGEventRef> m_pendingDesktopDownEvent;
+    CGPoint m_pendingDesktopDragOrigin{};
+    std::int64_t m_pendingDesktopDragDisplayId = 0;
     TrackpadInput m_trackpadInput;
     std::shared_ptr<std::atomic_bool> m_trackpadCallbackEnabled;
     std::atomic_bool m_trackpadTouchActive{false};
