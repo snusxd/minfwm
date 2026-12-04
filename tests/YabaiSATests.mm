@@ -2,6 +2,7 @@
 
 #include "YabaiSA.hpp"
 #include "WindowRenderer.hpp"
+#include "../src/sa/common.h"
 
 #include <cerrno>
 #include <chrono>
@@ -69,8 +70,8 @@ bool writeAll(int fd, const void* buffer, size_t length) {
 
 class FakeSAServer final {
 public:
-    FakeSAServer(bool invalidAck, bool delayAck, uint32_t attributes = 0x20,
-                 bool eofAck = false, std::string version = "2.1.29", bool truncated = false,
+    FakeSAServer(bool invalidAck, bool delayAck, uint32_t attributes = MINFWM_SA_CAP_WINDOW_FOCUS,
+                 bool eofAck = false, std::string version = MINFWM_SA_VERSION, bool truncated = false,
                  int commands = 1) {
         char pathTemplate[] = "/tmp/minfwm-sa-test-XXXXXX";
         const int placeholder = ::mkstemp(pathTemplate);
@@ -176,28 +177,28 @@ void testMovementWithoutFocusCapability() {
         expect(ready, "SA layering does not require the SET_WINDOW focus flag");
         if (ready) expect(sa.setWindowLayer(42, 11), "zero-flag SA can send layer commands");
     }
-    for (const std::string version : {"3.1.29", "2.invalid", "2.", "2.1.29garbage"}) {
-        FakeSAServer server(false, false, 0x20, false, version);
+    for (const std::string version : {"3.0.0", "2.1.29", "1.invalid", "1.", "1.0.0garbage"}) {
+        FakeSAServer server(false, false, MINFWM_SA_CAP_WINDOW_FOCUS, false, version);
         minfwm::YabaiSA sa(server.path());
         expect(!sa.handshake() && !sa.compatible(), "unknown or malformed versions remain unavailable");
     }
-    FakeSAServer truncated(false, false, 0, false, "2.1.29", true);
+    FakeSAServer truncated(false, false, 0, false, MINFWM_SA_VERSION, true);
     minfwm::YabaiSA sa(truncated.path());
     expect(!sa.handshake() && !sa.compatible(), "zero flags do not bypass validation of truncated handshakes");
 }
 
 void testWindowFocusCapability() {
     {
-        FakeSAServer server(false, false, 0x20, false, "2.1.29", false, 1);
+        FakeSAServer server(false, false, MINFWM_SA_CAP_WINDOW_FOCUS, false, MINFWM_SA_VERSION, false, 1);
         minfwm::YabaiSA sa(server.path());
         expect(sa.handshake() && sa.supportsWindowFocus(),
                "SET_WINDOW handshake capability enables native window focus");
         expect(sa.focusWindow(0x12345678), "native focus command is sent for a nonzero WID");
-        expect(server.opcodes() == std::vector<uint8_t>{0x0c},
-               "native focus uses the Yabai window-focus opcode");
+        expect(server.opcodes() == std::vector<uint8_t>{MINFWM_SA_OP_WINDOW_FOCUS},
+               "native focus uses the SA window-focus opcode");
     }
     {
-        FakeSAServer server(false, false, 0, true, "2.1.29", false, 0);
+        FakeSAServer server(false, false, 0, true, MINFWM_SA_VERSION, false, 0);
         minfwm::YabaiSA sa(server.path());
         expect(sa.handshake() && !sa.supportsWindowFocus() && !sa.focusWindow(42),
                "native window focus is rejected when SET_WINDOW is unavailable");
@@ -299,7 +300,7 @@ void testAbsoluteTransforms() {
                "invalid native normalization geometry is never sent");
     }
     {
-        FakeSAServer server(false, false, 0x780, false, "2.1.29", false, 3);
+        FakeSAServer server(false, false, 0x780, false, MINFWM_SA_VERSION, false, 3);
         minfwm::YabaiSABackend sa(server.path(), [](AXUIElementRef, uint32_t, int, int) { return true; }, true);
         expect(sa.initialize() && sa.presentOverview(nullptr, 42, 200, 100, 0.5f).succeeded(), "experimental handoff begins in overview");
         expect(sa.moveNative(nullptr, 42, 450, 200).succeeded() && !sa.hasTransform(42), "experimental handoff clears active presentation");
@@ -309,7 +310,7 @@ void testAbsoluteTransforms() {
                "experimental handoff retains cleanup ownership until final reset");
     }
     {
-        FakeSAServer server(false, false, 0x780, false, "2.1.29", false, 3);
+        FakeSAServer server(false, false, 0x780, false, MINFWM_SA_VERSION, false, 3);
         minfwm::YabaiSABackend sa(server.path(), [](AXUIElementRef, uint32_t, int, int) { return true; });
         expect(sa.initialize() && sa.presentOverview(nullptr, 42, 200, 100, 0.5f).succeeded(), "compatible handoff begins in overview");
         expect(sa.moveNative(nullptr, 42, 450, 200).succeeded() && !sa.hasTransform(42), "overview handoff returns native input geometry");
@@ -320,7 +321,7 @@ void testAbsoluteTransforms() {
     }
 
     {
-        FakeSAServer server(false, false, 0x180, false, "2.1.29", false, 3);
+        FakeSAServer server(false, false, 0x180, false, MINFWM_SA_VERSION, false, 3);
         minfwm::YabaiSABackend sa(server.path(), [](AXUIElementRef, uint32_t, int, int) { return true; });
         expect(sa.initialize() && sa.move(nullptr, 42, 100, -120).succeeded(), "native handoff starts with a transformed window");
         expect(sa.moveNative(nullptr, 42, 450, 200).succeeded() && !sa.hasTransform(42),
@@ -329,13 +330,13 @@ void testAbsoluteTransforms() {
                "native frame moves before the presentation transform resets");
     }
     {
-        FakeSAServer server(false, false, 0x80, false, "2.1.29");
+        FakeSAServer server(false, false, 0x80, false, MINFWM_SA_VERSION);
         minfwm::YabaiSA sa(server.path());
         expect(sa.handshake() && !sa.supportsTransforms(), "stale cleanup payload cannot enable transforms");
     }
 
     {
-        FakeSAServer server(false, false, 0x180, false, "2.1.29", false, 3);
+        FakeSAServer server(false, false, 0x180, false, MINFWM_SA_VERSION, false, 3);
         bool readback = false;
         minfwm::YabaiSABackend sa(server.path(), [&](AXUIElementRef, uint32_t, int, int) { return readback; });
         expect(sa.initialize(), "native interaction initializes transform backend");
@@ -351,7 +352,7 @@ void testAbsoluteTransforms() {
     }
 
     {
-        FakeSAServer server(false, false, 0x180, false, "2.1.29", false, 3);
+        FakeSAServer server(false, false, 0x180, false, MINFWM_SA_VERSION, false, 3);
         bool matches = true;
         minfwm::YabaiSABackend sa(server.path(), [&](AXUIElementRef, uint32_t, int, int) { return matches; });
         expect(sa.initialize(), "delayed presentation verification initializes SA backend");
@@ -373,7 +374,7 @@ void testAbsoluteTransforms() {
     }
 
     {
-        FakeSAServer server(false, false, 0x380, false, "2.1.29", false, 3);
+        FakeSAServer server(false, false, 0x380, false, MINFWM_SA_VERSION, false, 3);
         bool readback = false;
         minfwm::YabaiSABackend sa(server.path(), [&](AXUIElementRef, uint32_t, int, int) { return readback; });
         expect(sa.initialize(), "scaled native interaction initializes overview backend");
@@ -387,7 +388,7 @@ void testAbsoluteTransforms() {
     }
 
     {
-        FakeSAServer server(false, false, 0x380, true, "2.1.29", false, 2);
+        FakeSAServer server(false, false, 0x380, true, MINFWM_SA_VERSION, false, 2);
         minfwm::YabaiSABackend sa(server.path(), [](AXUIElementRef, uint32_t, int, int) { return true; });
         expect(sa.initialize(), "scaled native interaction handles absent ACK");
         expect(!sa.presentOverviewPreservingTransform(nullptr, 42, -200, 100, .5f).succeeded() && sa.hasTransform(42),
@@ -396,27 +397,27 @@ void testAbsoluteTransforms() {
         (void)sa.resetTransform(42);
     }
 
-    for (const auto version : {"2.1.30", "2.1.29"}) {
+    for (const auto version : {"1.0.1", "1.0.0"}) {
         FakeSAServer server(false, false, 0x180, false, version);
         minfwm::YabaiSA sa(server.path());
         expect(sa.handshake(), "transform capability handshake is complete");
-        const bool extension = std::string(version) == "2.1.29";
+        const bool extension = std::string(version) == MINFWM_SA_VERSION;
         expect(sa.supportsTransforms() == extension, "extension requires both exact version and capability");
         if (extension) expect(sa.transformWindow(42, -100, -120), "absolute translation accepts an explicit zero ACK");
-        else expect(!sa.transformWindow(42, 0, 0), "stock SA never receives extension commands");
+        else expect(!sa.transformWindow(42, 0, 0), "mismatched version never receives extension commands");
     }
     {
-        FakeSAServer server(false, false, 0, false, "2.1.29");
+        FakeSAServer server(false, false, 0, false, MINFWM_SA_VERSION);
         minfwm::YabaiSA sa(server.path());
         expect(sa.handshake() && !sa.supportsTransforms(), "version alone cannot enable transforms");
     }
     {
-        FakeSAServer server(false, false, 0x180, true, "2.1.29");
+        FakeSAServer server(false, false, 0x180, true, MINFWM_SA_VERSION);
         minfwm::YabaiSA sa(server.path());
         expect(sa.handshake() && !sa.transformWindow(42, 0, -120), "EOF cannot acknowledge an absolute transform");
     }
     {
-        FakeSAServer server(false, false, 0x180, false, "2.1.29", false, 3);
+        FakeSAServer server(false, false, 0x180, false, MINFWM_SA_VERSION, false, 3);
         minfwm::YabaiSABackend sa(server.path(), [](AXUIElementRef, uint32_t, int, int) { return true; });
         expect(sa.initialize() && sa.usesTransforms(), "backend selects translation instead of physical movement");
         expect(sa.move(nullptr, 42, 10, -120).succeeded(), "first absolute target applies");
@@ -424,7 +425,7 @@ void testAbsoluteTransforms() {
         expect(sa.resetTransform(42).succeeded() && sa.resetTransform(42).succeeded(), "reset is idempotent without a duplicate packet");
     }
     {
-        FakeSAServer server(false, false, 0x180, false, "2.1.29", false, 2);
+        FakeSAServer server(false, false, 0x180, false, MINFWM_SA_VERSION, false, 2);
         minfwm::YabaiSABackend sa(server.path(), [](AXUIElementRef, uint32_t, int, int) { return false; });
         expect(sa.initialize(), "failed readback test enables transform backend");
         FallbackBackend ax;
@@ -473,7 +474,7 @@ int main() {
                 0x9c, 0xff, 0xff, 0xff, 0x88, 0xff, 0xff, 0xff, 0xf4, 1, 0, 0},
                "overview packet adds a bounded integer scale to absolute coordinates");
         for (uint32_t flags : {0x180u, 0x200u, 0x380u}) {
-            FakeSAServer server(false, false, flags, false, "2.1.29", false, flags == 0x380 ? 2 : 0);
+            FakeSAServer server(false, false, flags, false, MINFWM_SA_VERSION, false, flags == 0x380 ? 2 : 0);
             minfwm::YabaiSABackend backend(server.path(), [](AXUIElementRef, uint32_t, int, int) { return true; });
             expect(backend.initialize() && backend.supportsOverview() == (flags == 0x380),
                    "overview requires both lifecycle flags and the new scale capability");
@@ -491,10 +492,16 @@ int main() {
                 0x9c, 0xff, 0xff, 0xff, 0x88, 0xff, 0xff, 0xff},
                "native handoff packet carries peer ownership and signed physical coordinates");
         for (uint32_t flags : {0x400u, 0x380u, 0x780u}) {
-            FakeSAServer server(false, false, flags, false, "2.1.29", false, 0);
+            FakeSAServer server(false, false, flags, false, MINFWM_SA_VERSION, false, 0);
             minfwm::YabaiSA sa(server.path());
             expect(sa.handshake() && sa.supportsNativeHandoff() == (flags == 0x780),
                    "atomic native handoff requires every prior lifecycle and overview capability");
+        }
+        {
+            FakeSAServer server(false, false, MINFWM_SA_CAP_ALL, false, MINFWM_SA_VERSION, false, 1);
+            minfwm::YabaiSA sa(server.path());
+            expect(sa.handshake() && sa.supportsPinnedLevels() && sa.setWindowPinned(42, true),
+                   "MINFWM_SA_CAP_ALL enables pinned levels");
         }
         testInvalidAckAndTimeout();
         testMovementWithoutFocusCapability();

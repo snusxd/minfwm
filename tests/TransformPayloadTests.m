@@ -70,7 +70,9 @@ static CFArrayRef fakeWindowInfo(CGWindowListOption options, CGWindowID wid) {
     return array;
 }
 #define CGWindowListCopyWindowInfo fakeWindowInfo
-#include "../integrations/yabai/minfwm_transform.m"
+#define MINFWM_SA_TESTS_MOCK_SKYLIGHT
+#include "../src/sa/minfwm_transform.m"
+#undef MINFWM_SA_TESTS_MOCK_SKYLIGHT
 #undef CGWindowListCopyWindowInfo
 
 static void expect(bool value, const char *message) {

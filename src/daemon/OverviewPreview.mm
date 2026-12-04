@@ -4,6 +4,7 @@
 
 #include "OverviewPreview.hpp"
 #include "OverviewPreviewPolicy.hpp"
+#include "OverviewZOrder.hpp"
 #include "WindowPool.hpp"
 #include <algorithm>
 #include <cmath>
@@ -218,7 +219,8 @@ public:
             canvas.panel.hasShadow = NO;
             canvas.panel.ignoresMouseEvents = YES;
             canvas.panel.hidesOnDeactivate = NO;
-            canvas.panel.level = CGWindowLevelForKey(kCGPopUpMenuWindowLevelKey) - 1;
+            // Keep preview panels below sublevel-11 live windows (such as the focused window).
+            canvas.panel.level = CGWindowLevelForKey(kCGNormalWindowLevelKey);
             canvas.panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                 NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
             canvas.panel.contentView.wantsLayer = YES;
@@ -458,12 +460,8 @@ bool OverviewPreview::beginDisplay(int64_t displayId, core::Rect bounds, float s
     }
     state.logMode(displayId, "previews", scale, !active);
     auto& display = state.displays[displayId];
-    auto ordering = frontToBack;
-    for (auto wid : display.frontToBack) {
-        if (std::find(ordering.begin(), ordering.end(), wid) == ordering.end()) ordering.push_back(wid);
-    }
     display.bounds = bounds;
-    display.frontToBack = std::move(ordering);
+    display.frontToBack = core::mergeFrontToBackOrder(frontToBack, display.frontToBack);
     display.previousItems = std::move(display.items);
     display.items.clear();
     display.frameOpen = true;
@@ -571,13 +569,8 @@ void OverviewPreview::show(int64_t displayId, const std::shared_ptr<ClientWindow
     if (display == state.displays.end() || entry == state.images.end() || entry->second.window.lock() != window ||
         !entry->second.image) return;
     auto& target = display->second;
-    auto index = std::find(target.frontToBack.begin(), target.frontToBack.end(), window->wid());
-    if (index == target.frontToBack.end()) {
-        target.frontToBack.push_back(window->wid());
-        index = std::prev(target.frontToBack.end());
-    }
     // Negative ranks keep already shown layers stable as new windows append behind them.
-    const double zOrder = -static_cast<double>(std::distance(target.frontToBack.begin(), index));
+    const double zOrder = core::assignOverviewZOrder(target.frontToBack, window->wid());
     target.items.push_back({window, physical, entry->second.image, zOrder});
     state.presenter->show(displayId, window->wid(), entry->second.image, physical, zOrder);
     if (!target.firstPreviewLogged) {

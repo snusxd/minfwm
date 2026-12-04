@@ -24,7 +24,7 @@ Run it on every file you plan to edit and read what it prints. Claude Code auto-
 | Window drag, clipped title bars, ownership | `src/core/{WindowDrag,WindowOwnership,NativeWindowInteraction}.hpp` | `src/daemon/WindowManager.mm`, `tests/WindowInteractionTests.mm` |
 | Window discovery, AX events, focus | `src/daemon/{AXObserver,AXBackend}.mm` | `WindowPool.mm`, `BookmarkFocus.hpp` |
 | Applying transforms / off-screen placement | `src/daemon/{WindowRenderer,WindowPosition}.mm` | backend `YabaiSA.mm`, interface `WindowBackend.hpp` |
-| Yabai SA handshake, packets, patches | `src/daemon/YabaiSA.mm` | `tools/build_yabai_sa.py`, `tests/{YabaiSATests,TransformPayloadTests}.*` |
+| `minfwm-sa` handshake, packets, loader | `src/daemon/YabaiSA.mm`, `src/sa/` | `tests/{YabaiSATests,TransformPayloadTests}.*` |
 | Keyboard shortcuts, event tap | `src/daemon/InputInterceptor.mm` | config keys in `ConfigManager.mm` |
 | Overview previews (ScreenCaptureKit) | `src/daemon/OverviewPreview.mm` | `src/core/OverviewPreviewPolicy.hpp` |
 | Config (TOML), reload | `src/daemon/ConfigManager.mm` | `config/`, `docs/wiki/Configuration.md`, `tests/ConfigTests.mm` |

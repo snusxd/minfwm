@@ -199,6 +199,13 @@ BackendResult WindowRenderer::restoreLayer(ClientWindow& window) {
     return result;
 }
 
+void WindowRenderer::reassertLayer(ClientWindow& window) {
+    if (!window.isLayerSet || window.pinned || window.pinnedLevelSet) return;
+    (void)setLayer(window, kCGNormalWindowLevelKey);
+    window.isLayerSet = setLayer(window, kCGPopUpMenuWindowLevelKey).succeeded();
+    window.layerAttempted = true;
+}
+
 BackendResult WindowRenderer::presentNativeInteraction(ClientWindow& window, core::Rect physical, float scale,
                                                        bool presentationMatches, double now) {
     WindowTraceScope scope(window.traceGestureId);
@@ -515,7 +522,10 @@ BackendResult WindowRenderer::restore(ClientWindow& window, double now) {
         if (shown) window.isAXHidden = false;
     }
     const core::Rect original = *window.originalPhysicalRect;
-    const BackendResult geometry = m_ax.restore(window.ref(), window.wid(), x, y, original.w, original.h);
+    BackendResult geometry = m_ax.restore(window.ref(), window.wid(), x, y, original.w, original.h);
+    if (!geometry.succeeded() && !window.needsGeometryRestore && m_yabai.usesTransforms()) {
+        geometry = m_yabai.moveNative(window.ref(), window.wid(), x, y);
+    }
     window.needsGeometryRestore = !geometry.succeeded();
     if (geometry.succeeded()) {
         if (shown) window.isHidden = false;

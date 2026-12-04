@@ -83,6 +83,98 @@ add_library(minfwm_overview_preview STATIC src/daemon/OverviewPreview.mm)
 set_source_files_properties(src/daemon/OverviewPreview.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 target_link_libraries(minfwm_overview_preview PUBLIC minfwm_window_pool ${SCREEN_CAPTURE_KIT_FRAMEWORK})
 
+# Embedded native scripting addition (loader + payload compiled for Dock's ABI).
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(MINFWM_SA_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(MINFWM_SA_LOADER_OBJ "${MINFWM_SA_GEN_DIR}/minfwm_sa_loader.o")
+set(MINFWM_SA_LOADER_H "${MINFWM_SA_GEN_DIR}/sa_loader_embedded.h")
+set(MINFWM_SA_INJECTOR_BIN "${MINFWM_SA_GEN_DIR}/minfwm_sa_injector")
+set(MINFWM_SA_PAYLOAD_BIN "${MINFWM_SA_GEN_DIR}/minfwm_sa_payload")
+set(MINFWM_SA_EMBEDDED_H "${MINFWM_SA_GEN_DIR}/sa_embedded.h")
+
+if((CMAKE_OSX_ARCHITECTURES STREQUAL "arm64") OR
+   (NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64"))
+    set(MINFWM_SA_ARCH_FLAGS -arch arm64e)
+elseif((CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64") OR
+       (NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"))
+    set(MINFWM_SA_ARCH_FLAGS -arch x86_64)
+else()
+    set(MINFWM_SA_ARCH_FLAGS -arch arm64e -arch x86_64)
+endif()
+
+set(MINFWM_SA_SYSROOT_FLAGS "")
+if(CMAKE_OSX_SYSROOT)
+    set(MINFWM_SA_SYSROOT_FLAGS -isysroot "${CMAKE_OSX_SYSROOT}")
+endif()
+
+add_custom_command(
+    OUTPUT "${MINFWM_SA_LOADER_OBJ}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${MINFWM_SA_GEN_DIR}"
+    COMMAND "${CMAKE_OBJC_COMPILER}" -x c ${MINFWM_SA_ARCH_FLAGS} ${MINFWM_SA_SYSROOT_FLAGS}
+        -O2 -c "${CMAKE_SOURCE_DIR}/src/sa/loader.c" -o "${MINFWM_SA_LOADER_OBJ}"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/sa/loader.c" "${CMAKE_SOURCE_DIR}/src/sa/common.h"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${MINFWM_SA_PAYLOAD_BIN}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${MINFWM_SA_GEN_DIR}"
+    COMMAND "${CMAKE_OBJC_COMPILER}" ${MINFWM_SA_ARCH_FLAGS} ${MINFWM_SA_SYSROOT_FLAGS}
+        -shared -fno-objc-arc -O2
+        -framework Foundation -framework CoreGraphics -framework ApplicationServices
+        "${CMAKE_SOURCE_DIR}/src/sa/payload.m" -o "${MINFWM_SA_PAYLOAD_BIN}"
+    COMMAND codesign --force --sign - "${MINFWM_SA_PAYLOAD_BIN}"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/sa/payload.m"
+            "${CMAKE_SOURCE_DIR}/src/sa/minfwm_transform.m"
+            "${CMAKE_SOURCE_DIR}/src/sa/common.h"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${MINFWM_SA_LOADER_H}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/src/sa/embed_sa.py"
+        --loader "${MINFWM_SA_LOADER_OBJ}"
+        --output "${MINFWM_SA_LOADER_H}"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/sa/embed_sa.py"
+            "${MINFWM_SA_LOADER_OBJ}"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${MINFWM_SA_INJECTOR_BIN}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${MINFWM_SA_GEN_DIR}"
+    COMMAND "${CMAKE_OBJC_COMPILER}" -x c ${MINFWM_SA_ARCH_FLAGS} ${MINFWM_SA_SYSROOT_FLAGS}
+        -O2 -I "${MINFWM_SA_GEN_DIR}" -I "${CMAKE_SOURCE_DIR}/src/sa"
+        "${CMAKE_SOURCE_DIR}/src/sa/injector.c" -o "${MINFWM_SA_INJECTOR_BIN}"
+    COMMAND codesign --force --sign - "${MINFWM_SA_INJECTOR_BIN}"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/sa/injector.c"
+            "${CMAKE_SOURCE_DIR}/src/sa/common.h"
+            "${MINFWM_SA_LOADER_H}"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${MINFWM_SA_EMBEDDED_H}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/src/sa/embed_sa.py"
+        --injector "${MINFWM_SA_INJECTOR_BIN}"
+        --payload "${MINFWM_SA_PAYLOAD_BIN}"
+        --output "${MINFWM_SA_EMBEDDED_H}"
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/sa/embed_sa.py"
+            "${MINFWM_SA_INJECTOR_BIN}"
+            "${MINFWM_SA_PAYLOAD_BIN}"
+    VERBATIM
+)
+
+add_custom_target(minfwm_sa_embedded DEPENDS "${MINFWM_SA_EMBEDDED_H}")
+
+add_library(minfwm_sa_loader STATIC
+    src/sa/SALoader.mm
+    "${MINFWM_SA_EMBEDDED_H}"
+)
+add_dependencies(minfwm_sa_loader minfwm_sa_embedded)
+target_include_directories(minfwm_sa_loader PUBLIC src/sa "${MINFWM_SA_GEN_DIR}")
+target_link_libraries(minfwm_sa_loader PUBLIC minfwm_common ${COMMON_LIBS})
+
 # Daemon adapters, also linked by socket lifecycle tests without starting AX.
 add_library(minfwm_daemon_runtime STATIC
     src/daemon/DaemonRunLoop.mm
@@ -96,7 +188,7 @@ add_library(minfwm_daemon_runtime STATIC
     src/daemon/ConfigManager.mm
 )
 target_include_directories(minfwm_daemon_runtime SYSTEM PRIVATE third_party/tomlplusplus)
-target_link_libraries(minfwm_daemon_runtime PUBLIC minfwm_ipc_transport minfwm_window_runtime minfwm_overview_preview ${COMMON_LIBS})
+target_link_libraries(minfwm_daemon_runtime PUBLIC minfwm_ipc_transport minfwm_window_runtime minfwm_overview_preview minfwm_sa_loader ${COMMON_LIBS})
 
 # CLI and daemon share one executable. LaunchAgent starts it with the `daemon`
 # subcommand; normal invocations continue to use the CLI commands.
@@ -193,6 +285,10 @@ if(BUILD_TESTING)
     target_link_libraries(minfwm_pan_gesture_tests PRIVATE minfwm_core)
     add_test(NAME minfwm_pan_gesture_tests COMMAND minfwm_pan_gesture_tests)
 
+    add_executable(minfwm_overview_zorder_tests tests/OverviewZOrderTests.cpp)
+    target_link_libraries(minfwm_overview_zorder_tests PRIVATE minfwm_core)
+    add_test(NAME minfwm_overview_zorder_tests COMMAND minfwm_overview_zorder_tests)
+
     add_executable(minfwm_window_pool_tests tests/WindowPoolTests.mm)
     target_link_libraries(minfwm_window_pool_tests PRIVATE minfwm_window_pool)
     add_test(NAME minfwm_window_pool_tests COMMAND minfwm_window_pool_tests)
@@ -230,7 +326,7 @@ if(BUILD_TESTING)
         src/daemon/YabaiSA.mm
     )
     target_include_directories(minfwm_yabai_sa_tests PRIVATE src/daemon)
-    target_link_libraries(minfwm_yabai_sa_tests PRIVATE minfwm_window_runtime minfwm_common ${COMMON_LIBS})
+    target_link_libraries(minfwm_yabai_sa_tests PRIVATE minfwm_window_runtime minfwm_sa_loader minfwm_common ${COMMON_LIBS})
     add_test(NAME minfwm_yabai_sa_tests COMMAND minfwm_yabai_sa_tests)
 
     add_test(NAME minfwm_service_cli_tests

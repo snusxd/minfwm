@@ -7,6 +7,7 @@
 #include "../core/Visibility.hpp"
 #include "../core/WindowOwnership.hpp"
 #include "../core/OverviewPreviewPolicy.hpp"
+#include "../core/OverviewZOrder.hpp"
 #include "../core/WindowDrag.hpp"
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -102,7 +103,7 @@ bool WindowManager::initialize(bool allowAdministratorLoad) {
     m_displays.clear();
     const bool yabaiAvailable = m_yabaiBackend.initialize(allowAdministratorLoad);
     if (!yabaiAvailable || !m_yabaiBackend.usesTransforms() || !m_yabaiBackend.supportsPinnedLevels()) {
-        std::cerr << "WindowManager: required Yabai Scripting Addition transform and pinned-level capabilities are unavailable"
+        std::cerr << "WindowManager: required minfwm Scripting Addition transform and pinned-level capabilities are unavailable"
                   << std::endl;
         return false;
     }
@@ -497,6 +498,7 @@ void WindowManager::shutdown() {
     m_hiddenApplications.clear();
     m_onscreenWindows.reset();
     m_overviewWindowOrders.clear();
+    m_sessionWindowOrder.clear();
     m_overviewTrace = {};
     m_windowHitTestSnapshot.clear();
     m_savedWindowLayouts.clear();
@@ -753,6 +755,7 @@ void WindowManager::refreshWindowSnapshot(double now) {
         m_onscreenWindows = std::move(ids);
         m_windowHitTestSnapshot = std::move(*visible);
     }
+    if (auto order = readFrontToBackWindowOrder()) m_sessionWindowOrder = std::move(*order);
     const auto liveIds = readSessionWindowIds();
     if (!liveIds) return; // A failed query is never evidence of destruction.
     for (auto& display : m_displays) {
@@ -810,25 +813,12 @@ void WindowManager::updateWindows(int64_t displayId) {
     if (m_nativeCommitPending) commitNativeInteraction();
     const auto* zoomDisplay = m_zoomRequest ? displayById(m_zoomRequest->displayId) : nullptr;
     const bool enteringOverview = zoomDisplay && !zoomDisplay->state().overviewActive();
+    if (now >= m_windowRefreshTime || enteringOverview) refreshWindowSnapshot(now);
     if (enteringOverview) {
         // Freeze the initial stacking order: parking removes originals from the
         // on-screen list, but must not reorder their cached thumbnails.
-        auto& order = m_overviewWindowOrders[zoomDisplay->id()];
-        order.clear();
-        auto windows = CFRef<CFArrayRef>::adopt(
-            CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
-        for (CFIndex index = 0; windows && index < CFArrayGetCount(windows.get()); ++index) {
-            auto info = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(windows.get(), index));
-            if (!info || CFGetTypeID(info) != CFDictionaryGetTypeID()) continue;
-            auto number = static_cast<CFNumberRef>(CFDictionaryGetValue(info, kCGWindowNumber));
-            uint32_t wid = 0;
-            if (number && CFGetTypeID(number) == CFNumberGetTypeID() &&
-                CFNumberGetValue(number, kCGWindowIDCFNumberType, &wid) && wid) {
-                order.push_back(wid);
-            }
-        }
+        m_overviewWindowOrders[zoomDisplay->id()] = m_sessionWindowOrder;
     }
-    if (now >= m_windowRefreshTime || enteringOverview) refreshWindowSnapshot(now);
     if (m_zoomRequest) {
         if (auto* display = displayById(m_zoomRequest->displayId)) {
             display->state().requestZoom(m_zoomRequest->delta, m_zoomRequest->anchor);
@@ -843,7 +833,7 @@ void WindowManager::updateWindows(int64_t displayId) {
     // Focus queries cross into another process; they must not run on every
     // presentation frame (especially on high-refresh-rate displays).
     bool focusChanged = false;
-    if (now >= m_focusRefreshTime) {
+    if (now >= m_focusRefreshTime || enteringOverview) {
         m_focusRefreshTime = now + 0.25;
         CFRef<AXUIElementRef> previousFocus = m_focusedWindow
             ? CFRef<AXUIElementRef>::retain(m_focusedWindow.get())
@@ -869,6 +859,18 @@ void WindowManager::updateWindows(int64_t displayId) {
             focusChanged = !CFEqual(previousFocus.get(), m_focusedWindow.get());
         } else {
             focusChanged = static_cast<bool>(previousFocus) != static_cast<bool>(m_focusedWindow);
+        }
+    }
+    if (auto focused = m_focusedWindow ? findWindow(m_focusedWindow.get()) : nullptr;
+        focused && focused->wid()) {
+        core::promoteFocusedWindow(m_sessionWindowOrder, focused->wid());
+        if (enteringOverview || focusChanged) {
+            for (const auto& display : m_displays) {
+                if ((enteringOverview && zoomDisplay && display->id() == zoomDisplay->id()) ||
+                    (focusChanged && display->state().overviewActive())) {
+                    core::promoteFocusedWindow(m_overviewWindowOrders[display->id()], focused->wid());
+                }
+            }
         }
     }
 
@@ -950,7 +952,17 @@ void WindowManager::updateWindows(int64_t displayId) {
         }
         renderedOverview = renderedOverview || state.overviewActive();
         bool overviewFailed = false;
-        for (const auto& window : display->windowPool().windows()) {
+        if (state.overviewActive() && m_overviewWindowOrders[display->id()].empty()) {
+            m_overviewWindowOrders[display->id()] = m_sessionWindowOrder;
+        }
+        const auto& activeOrder = state.overviewActive() ? m_overviewWindowOrders[display->id()] : m_sessionWindowOrder;
+        const auto& poolWindows = display->windowPool().windows();
+        std::vector<uint32_t> poolWids;
+        poolWids.reserve(poolWindows.size());
+        for (const auto& candidate : poolWindows) poolWids.push_back(candidate ? candidate->wid() : 0);
+        bool raiseRemainingLayers = false;
+        for (const std::size_t windowIndex : core::backToFrontIndices(poolWids, activeOrder)) {
+            const auto& window = poolWindows[windowIndex];
             if (!window || !window->ref()) continue;
             if (updateNativeInteraction(window, now)) continue;
             if (window->pinned) {
@@ -1053,7 +1065,15 @@ void WindowManager::updateWindows(int64_t displayId) {
                     window->lastRenderedX != std::round(physical.x) ||
                     window->lastRenderedY != std::round(physical.y) ||
                     window->lastRenderedScale != renderedScale) ++liveOverviewUpdates;
+                const bool wasLayerSet = window->isLayerSet;
                 const auto overview = m_renderer.renderOverview(*window, physical, state.scale(), now);
+                if (overview.succeeded() && !window->isHidden && !window->isAXHidden) {
+                    if (raiseRemainingLayers && wasLayerSet) {
+                        m_renderer.reassertLayer(*window);
+                    } else if (!wasLayerSet && window->isLayerSet) {
+                        raiseRemainingLayers = true;
+                    }
+                }
                 if (window == selectionWindow) {
                     selectionScale = state.scale();
                     selectionPresented = overview.succeeded() && !window->isHidden && !window->isAXHidden &&
@@ -1084,7 +1104,15 @@ void WindowManager::updateWindows(int64_t displayId) {
                 (void)m_renderer.hide(*window, physical, displayBounds, now, parkingPosition);
                 continue;
             }
+            const bool wasLayerSet = window->isLayerSet;
             const BackendResult rendered = m_renderer.render(*window, physical, now);
+            if (rendered.succeeded() && !window->isHidden && !window->isAXHidden) {
+                if (raiseRemainingLayers && wasLayerSet) {
+                    m_renderer.reassertLayer(*window);
+                } else if (!wasLayerSet && window->isLayerSet) {
+                    raiseRemainingLayers = true;
+                }
+            }
             if (window == pendingBookmarkFocus && rendered.succeeded() &&
                 bookmarkFocusReadiness(true, false, window->isHidden, window->isAXHidden,
                                        window->applicationSuspended) == BookmarkFocusReadiness::ready) {
@@ -1133,6 +1161,8 @@ void WindowManager::updateWindows(int64_t displayId) {
                 m_focusedWindow = CFRef<AXUIElementRef>::retain(selectionWindow->ref());
                 m_lastFocusedWindow = selectionWindow;
                 m_focusRefreshTime = now + 0.25;
+                core::promoteFocusedWindow(m_sessionWindowOrder, selectionWindow->wid());
+                core::promoteFocusedWindow(m_overviewWindowOrders[selectionDisplay->id()], selectionWindow->wid());
                 std::cout << "OverviewPreview: selection-focused WID=" << selectionWindow->wid()
                           << " scale=" << selectionScale << " rewind=false scale-preserved=true"
                           << " app-activated=" << applicationActivated

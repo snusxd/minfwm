@@ -32,17 +32,30 @@ BackendResult setSize(AXUIElementRef element, uint32_t wid, float width, float h
 
 BackendResult AXBackend::move(AXUIElementRef element, uint32_t wid, int x, int y) {
     const BackendResult result = setPosition(element, x, y);
-    if (!result.succeeded()) return result;
-    return {m_checkPosition && m_checkPosition(element, wid, x, y) ? BackendCode::ok : BackendCode::failed};
+    if (m_checkPosition && m_checkPosition(element, wid, x, y)) return {BackendCode::ok};
+    return {result.succeeded() ? BackendCode::failed : result.code};
 }
 
 BackendResult AXBackend::restore(AXUIElementRef element, uint32_t wid, int x, int y,
                                 float width, float height) {
     // A resize can constrain the frame again. Position and verify afterwards,
     // and attempt both operations even if either one fails.
-    const BackendResult resized = resize(element, wid, width, height);
+    auto sizeMatches = [&]() -> bool {
+        if (!element) return false;
+        CFRef<CFTypeRef> value;
+        if (AXUIElementCopyAttributeValue(element, kAXSizeAttribute, value.put()) != kAXErrorSuccess ||
+            !value || CFGetTypeID(value.get()) != AXValueGetTypeID()) return false;
+        CGSize actual{};
+        const auto axValue = static_cast<AXValueRef>(value.get());
+        return AXValueGetType(axValue) == kAXValueTypeCGSize &&
+            AXValueGetValue(axValue, kAXValueTypeCGSize, &actual) &&
+            std::isfinite(actual.width) && std::isfinite(actual.height) &&
+            std::abs(actual.width - width) <= 0.5 && std::abs(actual.height - height) <= 0.5;
+    };
+    const BackendResult resized = sizeMatches() ? BackendResult{BackendCode::ok} : resize(element, wid, width, height);
     const BackendResult moved = move(element, wid, x, y);
-    return resized.succeeded() ? moved : resized;
+    if (resized.succeeded() || sizeMatches()) return moved;
+    return resized;
 }
 
 BackendResult AXBackend::maximize(AXUIElementRef element) {

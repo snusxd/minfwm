@@ -158,7 +158,7 @@ bool readBounds(uint32_t wid, CGRect& frame) {
 bool toggleFixtureTransform(uint32_t wid, CGRect original, float targetY) {
     const char* user = std::getenv("USER");
     if (!user || !*user) return false;
-    const std::string path = std::string("/tmp/yabai-sa_") + user + ".socket";
+    const std::string path = std::string("/tmp/minfwm-sa_") + user + ".socket";
     sockaddr_un address{};
     if (path.size() >= sizeof(address.sun_path)) return false;
     address.sun_family = AF_UNIX;

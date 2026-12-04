@@ -17,7 +17,8 @@ struct ParsedCommandLine {
         STATUS,
         LIST_DISPLAYS,
         VERSION,
-        DEV_UPDATE
+        DEV_UPDATE,
+        LOAD_SA
     };
 
     Command command = Command::RELOAD;
@@ -25,6 +26,7 @@ struct ParsedCommandLine {
     float y = 0.0F;
     bool devVersion = false;
     bool attachLogs = false;
+    std::string saUser;
 };
 
 struct CommandLineParseResult {

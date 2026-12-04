@@ -201,6 +201,7 @@ private:
     std::set<pid_t> m_hiddenApplications;
     std::optional<std::unordered_set<uint32_t>> m_onscreenWindows;
     std::map<int64_t, std::vector<uint32_t>> m_overviewWindowOrders;
+    std::vector<uint32_t> m_sessionWindowOrder;
     OverviewPreview m_overviewPreviews;
     struct OverviewTrace {
         double since = 0;

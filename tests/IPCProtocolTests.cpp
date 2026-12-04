@@ -198,6 +198,30 @@ void testCommandLineParsing() {
     }
 
     {
+        const char* argv[] = {"minfwm", "load-sa"};
+        const auto result = minfwm::parseCommandLine(2, argv);
+        assert(result.command.has_value());
+        assert(result.command->command == ParsedCommandLine::Command::LOAD_SA);
+        assert(result.command->saUser.empty());
+    }
+
+    {
+        const char* argv[] = {"minfwm", "--load-sa", "--user", "alice"};
+        const auto result = minfwm::parseCommandLine(4, argv);
+        assert(result.command.has_value());
+        assert(result.command->command == ParsedCommandLine::Command::LOAD_SA);
+        assert(result.command->saUser == "alice");
+    }
+
+    {
+        const char* argv[] = {"minfwm", "load-sa", "--user=bob"};
+        const auto result = minfwm::parseCommandLine(3, argv);
+        assert(result.command.has_value());
+        assert(result.command->command == ParsedCommandLine::Command::LOAD_SA);
+        assert(result.command->saUser == "bob");
+    }
+
+    {
         const char* argv[] = {"minfwm", "camera", "move", "--y", "-2.25", "--x", "1.5"};
         const auto result = minfwm::parseCommandLine(7, argv);
         assert(result.command.has_value());

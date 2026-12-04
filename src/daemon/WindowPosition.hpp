@@ -25,6 +25,7 @@ bool windowPositionMatches(CGPoint actual, int x, int y);
 std::optional<std::unordered_set<uint32_t>> readOnscreenWindowIds();
 std::optional<std::vector<OnscreenWindowSnapshotEntry>> readOnscreenWindowSnapshot();
 std::optional<std::unordered_set<uint32_t>> readSessionWindowIds();
+std::optional<std::vector<uint32_t>> readFrontToBackWindowOrder();
 
 struct NativeWindowPresentation {
     CGRect frame;

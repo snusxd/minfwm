@@ -17,7 +17,7 @@ This document outlines the core architecture, design principles, and component b
 ┌───────────────────────────▼────────────────────────────┐
 │                      minfwm Daemon                     │
 │ AXObserver │ EventTap │ WindowManager │ Preview Capture│
-│              │ Renderer │ Yabai SA Backend            │
+│              │ Renderer │ minfwm-sa Backend           │
 └───────────────────────────┬────────────────────────────┘
                             │ Pure C++20 State & Math
 ┌───────────────────────────▼────────────────────────────┐
@@ -37,7 +37,7 @@ This document outlines the core architecture, design principles, and component b
   - **Accessibility APIs (`AXUIElement`, `AXObserver`)**: Discovers windows, tracks lifecycle and focus, reads and sets supported window attributes, and invokes the native Fill menu action when available.
   - **Core Graphics Event Tap (`CGEventTap`)**: Handles trackpad swipe/pinch, mouse pan and window dragging, and keyboard shortcuts.
   - **Window manager and renderer**: Keep each managed window's canvas rectangle, project it through its owning display camera, and apply or clear WindowServer presentation transforms. A user drag can transfer ownership between managed displays or release a window onto an ignored display.
-  - **Yabai Scripting Addition adapter**: Performs offscreen translation, overview scaling, and temporary pinned levels. Startup requires a compatible transform and pinned-level handshake; it aborts if either capability is missing.
+  - **`minfwm-sa` Scripting Addition adapter**: Performs offscreen translation, overview scaling, and temporary pinned levels. Startup requires a compatible transform and pinned-level handshake; it aborts if either capability is missing.
   - **Overview previews**: Optionally capture distant windows with ScreenCaptureKit and present snapshots in display overlay layers. Focused, pinned, whitelisted, selected, auxiliary, and actively dragged windows stay live. If Screen Recording access or capture is unavailable, windows remain live. Preview selection can focus a live original while preserving the current overview scale when `rewind-on-focus = false`.
   - **IPC server**: Listens on the Unix domain socket for CLI commands.
 - AppKit, Accessibility, and window presentation updates are coordinated on the main thread; screenshot capture completes asynchronously.

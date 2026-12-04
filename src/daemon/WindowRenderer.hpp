@@ -27,6 +27,7 @@ public:
     BackendResult hide(ClientWindow& window, core::Rect physical, core::Rect displayBounds, double now,
                        std::optional<core::Point> parkingPosition = std::nullopt);
     BackendResult restore(ClientWindow& window, double now);
+    void reassertLayer(ClientWindow& window);
     bool acceptNativeGeometry(ClientWindow& window, core::Rect physical, const core::DisplayState& state);
     bool acceptApplicationGeometry(ClientWindow& window, core::Rect physical,
                                    const core::DisplayState& state, bool transformed);

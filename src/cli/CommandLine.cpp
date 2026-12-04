@@ -119,6 +119,27 @@ CommandLineParseResult parseCommandLine(int argc, const char* const* argv) {
         return CommandLineParseResult{parsed, {}};
     }
 
+    if (command == "load-sa" || command == "--load-sa") {
+        ParsedCommandLine parsed;
+        parsed.command = ParsedCommandLine::Command::LOAD_SA;
+        if (argc == 2) {
+            return CommandLineParseResult{parsed, {}};
+        }
+        if (argc == 3 && argv[2] != nullptr) {
+            const std::string_view arg(argv[2]);
+            if (arg.starts_with("--user=") && arg.size() > 7) {
+                parsed.saUser = std::string(arg.substr(7));
+                return CommandLineParseResult{parsed, {}};
+            }
+        }
+        if (argc == 4 && argv[2] != nullptr && std::string_view(argv[2]) == "--user" &&
+            argv[3] != nullptr && argv[3][0] != '\0') {
+            parsed.saUser = argv[3];
+            return CommandLineParseResult{parsed, {}};
+        }
+        return invalidArguments("expected: load-sa [--user <name>]");
+    }
+
     if (command != "camera") {
         return invalidArguments("unknown command: " + std::string(command));
     }

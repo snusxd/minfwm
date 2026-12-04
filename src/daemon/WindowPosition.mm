@@ -49,6 +49,24 @@ std::optional<std::vector<OnscreenWindowSnapshotEntry>> readOnscreenWindowSnapsh
 std::optional<std::unordered_set<uint32_t>> readSessionWindowIds() {
     return readWindowIds(kCGWindowListOptionAll);
 }
+std::optional<std::vector<uint32_t>> readFrontToBackWindowOrder() {
+    auto windows = CFRef<CFArrayRef>::adopt(
+        CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    if (!windows) return {};
+    std::vector<uint32_t> order;
+    order.reserve(static_cast<size_t>(CFArrayGetCount(windows.get())));
+    for (CFIndex i = 0; i < CFArrayGetCount(windows.get()); ++i) {
+        auto info = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(windows.get(), i));
+        if (!info || CFGetTypeID(info) != CFDictionaryGetTypeID()) continue;
+        auto number = static_cast<CFNumberRef>(CFDictionaryGetValue(info, kCGWindowNumber));
+        uint32_t wid = 0;
+        if (number && CFGetTypeID(number) == CFNumberGetTypeID() &&
+            CFNumberGetValue(number, kCGWindowIDCFNumberType, &wid) && wid) {
+            order.push_back(wid);
+        }
+    }
+    return order;
+}
 
 std::optional<NativeWindowPresentation> readNativeWindowPresentation(uint32_t wid) {
     // Selected-window native observations and optional SA recovery; no AX calls.

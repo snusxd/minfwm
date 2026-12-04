@@ -22,7 +22,7 @@
 
 - `src/common/Protocol.hpp` is the versioned wire contract between CLI and daemon. A change there needs a focused CTest first (malformed frames, partial I/O) and a version decision.
 - Config reload is atomic: invalid TOML keeps the last valid snapshot.
-- Startup aborts when the Yabai SA handshake or a required capability (transform, pinned level) is missing. Never add a silent fallback.
+- Startup aborts when the `minfwm-sa` handshake or a required capability (transform, pinned level) is missing. Never add a silent fallback.
 - Daemon exit clears every WindowServer transform and restores native positions.
 
 ## Testing

@@ -60,7 +60,7 @@ int runDaemon() {
 
         auto& wm = minfwm::WindowManager::instance();
         if (!wm.initialize()) {
-            std::cerr << "minfwm service: required Yabai Scripting Addition is unavailable; see the installation guide" << std::endl;
+            std::cerr << "minfwm service: required minfwm Scripting Addition is unavailable; run 'minfwm load-sa'" << std::endl;
             server.stop();
             return 0;
         }

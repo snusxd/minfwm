@@ -1,13 +1,24 @@
-// Included by the pinned Yabai payload. All state belongs to its socket thread.
+// Derived from minfwm's Yabai SA integration (Yabai is MIT licensed,
+// Copyright (c) 2019 Åsmund Vikane; see src/sa/LICENSE.txt).
+// Included by src/sa/payload.m and tests/TransformPayloadTests.m.
+// All state belongs to the SA socket thread.
 #include <libproc.h>
 #include <signal.h>
 #include <time.h>
 #include <sys/proc_info.h>
 #include <math.h>
+#include <limits.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+
+#ifndef MINFWM_SA_TESTS_MOCK_SKYLIGHT
 extern CGError SLSDisableUpdate(int cid);
 extern CGError SLSReenableUpdate(int cid);
 extern CGError SLSSetWindowLevel(int cid, uint32_t wid, int level);
 extern CGError SLSGetWindowLevel(int cid, uint32_t wid, int *level);
+#endif
 
 struct minfwm_transform_entry {
     uint32_t wid;

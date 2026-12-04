@@ -4,8 +4,10 @@
 #include "DaemonControl.hpp"
 #include "IPCClient.hpp"
 #include "Protocol.hpp"
+#include "../sa/SALoader.hpp"
 
 #include <mach-o/dyld.h>
+#include <unistd.h>
 #include <csignal>
 #include <array>
 #include <chrono>
@@ -59,7 +61,7 @@ const char* errorCodeName(minfwm::ErrorCode error) {
 }
 
 void printUsage() {
-    std::cerr << "Usage: minfwm [service|start|stop|restart|dev-update|reload|enable|disable|status|list displays|version [--dev]] | camera move --x <value> --y <value>\n";
+    std::cerr << "Usage: minfwm [service|start|stop|restart|dev-update|reload|enable|disable|load-sa [--user <name>]|status|list displays|version [--dev]] | camera move --x <value> --y <value>\n";
 }
 
 std::string latestLocalCommit() {
@@ -197,7 +199,7 @@ std::string startupIssueSince(std::uintmax_t initialLogSize) {
     while (std::getline(log, line)) {
         if (line.find("minfwm service: Accessibility permission is not active") != std::string::npos ||
             line.find("minfwm service: waiting for Accessibility permission") != std::string::npos ||
-            line.find("minfwm service: required Yabai Scripting Addition is unavailable") != std::string::npos ||
+            line.find("minfwm service: required minfwm Scripting Addition is unavailable") != std::string::npos ||
             line.find("minfwm service: failed to start IPC server") != std::string::npos ||
             line.find("minfwm service: failed to bound Accessibility messaging timeout") != std::string::npos) {
             failure = line;
@@ -374,6 +376,23 @@ int main(int argc, const char * argv[]) {
                       << (layoutSaved ? "layout saved, " : "no running layout to save, ")
                       << "daemon restarted and confirmed ready via IPC" << std::endl;
             if (parsed.command->attachLogs) attachToDaemonLogs();
+            return 0;
+        }
+        if (command == minfwm::ParsedCommandLine::Command::LOAD_SA) {
+            const auto result = geteuid() == 0
+                ? minfwm::sa::installAndLoad(parsed.command->saUser)
+                : minfwm::sa::requestAdministratorLoad();
+            if (!result.ok) {
+                std::cerr << "minfwm: "
+                          << (result.message.empty() ? "failed to load scripting addition" : result.message)
+                          << '\n';
+                return 1;
+            }
+            if (!result.message.empty()) {
+                std::cout << "minfwm: " << result.message << '\n';
+            } else {
+                std::cout << "minfwm: scripting addition loaded successfully\n";
+            }
             return 0;
         }
         if (command == minfwm::ParsedCommandLine::Command::START ||

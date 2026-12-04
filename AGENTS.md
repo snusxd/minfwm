@@ -2,7 +2,8 @@
 
 ## Project Structure
 - `src/core/` — pure C++20 geometry, camera, display-state, and visibility policy (no macOS headers).
-- `src/daemon/` — Objective-C++ daemon (`minfwm daemon`): AX observers, event tap, Yabai SA backend, config, lifecycle, IPC server.
+- `src/daemon/` — Objective-C++ daemon (`minfwm daemon`): AX observers, event tap, native SA backend (`minfwm-sa`), config, lifecycle, IPC server.
+- `src/sa/` — built-in `minfwm-sa` Dock scripting addition payload, Mach loader, and `SALoader`.
 - `src/cli/` — `minfwm` CLI; `src/common/Protocol.hpp` owns the versioned wire contract.
 - `tests/` — dependency-free C++/Objective-C++ CTest targets.
 - `docs/wiki/` — project documentation.
@@ -12,11 +13,12 @@
 cmake -S . -B build -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
+./build/minfwm load-sa
 ./build/minfwm daemon
 ./build/minfwm reload
 ./build/minfwm camera move --x 100 --y 0
 ```
-- `minfwm daemon` requires Accessibility permission, SIP disabled, and a compatible Yabai SA (transform + pinned-level support).
+- `minfwm daemon` requires Accessibility permission, SIP disabled, and the native `minfwm-sa` loaded (transform + pinned-level support; `minfwm load-sa` installs and loads it).
 - Unix socket: `$TMPDIR/minfwm.sock` (user-owned, mode `0600`).
 
 ## File-Scoped Commands

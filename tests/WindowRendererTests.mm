@@ -694,7 +694,47 @@ void testManyPreviewFramesDoNotMoveOriginals() {
            "100 windows across 60 frames require only 100 one-time parking moves instead of 6000 live updates");
 }
 
+void testReassertLayerTogglesNormalThenPopup() {
+    RecordingBackend ax, sa;
+    sa.layerCode = BackendCode::ok;
+    ClientWindow window(nullptr, 90);
+    initializeWindow(window);
+    WindowRenderer renderer(ax, sa);
+    expect(renderer.render(window, {100, 100, 640, 480}, 1).succeeded() && window.isLayerSet,
+           "initial render sets managed sublevel");
+    sa.calls.clear();
+    renderer.reassertLayer(window);
+    expect(sa.calls == std::vector<std::string>{"layer", "layer"} &&
+           sa.layer == kCGPopUpMenuWindowLevelKey && window.isLayerSet,
+           "reassertLayer toggles normal then popup sublevel to reorder window");
+    window.pinnedLevelSet = true;
+    sa.calls.clear();
+    renderer.reassertLayer(window);
+    expect(sa.calls.empty(), "reassertLayer skips temporary-topmost windows");
+}
+
+void testRestoreFallsBackToNativeMoveWhenAXFailsWithoutResizeNeed() {
+    RecordingBackend ax, sa;
+    sa.transforms = true;
+    sa.layerCode = BackendCode::ok;
+    ax.resizeCode = BackendCode::failed;
+    ClientWindow window(nullptr, 91);
+    initializeWindow(window);
+    WindowRenderer renderer(ax, sa, [](AXUIElementRef, uint32_t, int, int) { return true; });
+    expect(renderer.render(window, {100, -120, 640, 480}, 1).succeeded(),
+           "transform render succeeds");
+    sa.calls.clear();
+    ax.calls.clear();
+    expect(renderer.restore(window, 2).succeeded(),
+           "restore succeeds via SA native move when AX resize fails and window was never shrunk");
+    expect(std::find(sa.calls.begin(), sa.calls.end(), "native") != sa.calls.end() &&
+           sa.x == -1700 && sa.y == -200 && !window.needsGeometryRestore && !window.isLayerSet,
+           "fallback restores original physical position and layer");
+}
+
 int main() {
+    testReassertLayerTogglesNormalThenPopup();
+    testRestoreFallsBackToNativeMoveWhenAXFailsWithoutResizeNeed();
     testNativeInteractionHasOnlyPresentationOwnership();
     testManyPreviewFramesDoNotMoveOriginals();
     testPreviewParkingAndRecovery();

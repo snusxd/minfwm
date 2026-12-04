@@ -1,6 +1,6 @@
-# Yabai Scripting Addition Integration
+# Scripting Addition Integration (`minfwm-sa`)
 
-`minfwm` relies on a patched version of the **Yabai Scripting Addition (SA)** to manage windows beyond the standard macOS screen boundaries.
+`minfwm` includes a built-in **Scripting Addition (`minfwm-sa`)** to manage windows beyond the standard macOS screen boundaries.
 
 ---
 
@@ -10,7 +10,7 @@ By default, macOS WindowServer strictly confines application windows to the usab
 - Windows cannot normally be positioned above the top menu bar or far outside the visible screen.
 - macOS Accessibility APIs alone cannot smoothly translate or scale windows for aerial canvas overviews.
 
-The Yabai Scripting Addition injects lightweight code into macOS WindowServer/Dock. `minfwm` uses its patched transform support to move and scale windows beyond normal screen bounds and its pinned-level support to keep pinned and temporarily maximized windows above other windows. The daemon checks both capabilities during startup and exits if the loaded addition is incompatible.
+The `minfwm-sa` Scripting Addition injects lightweight code into macOS WindowServer/Dock. `minfwm` uses its transform support to move and scale windows beyond normal screen bounds and its pinned-level support to keep pinned and temporarily maximized windows above other windows. The daemon checks both capabilities during startup and exits if the loaded addition is unavailable or incompatible.
 
 ---
 
@@ -30,42 +30,43 @@ Because macOS protects system processes, loading any Scripting Addition requires
 
 ---
 
-## Building and Loading the Scripting Addition
+## Installing and Loading the Scripting Addition
 
-`minfwm` includes an automated script that checks out the compatible Yabai version, applies the required transform patches, and builds the addition locally.
+`minfwm` embeds the Scripting Addition payload directly in the `minfwm` binary and installs it to `/Library/ScriptingAdditions/minfwm.osax`.
 
 1. Stop `minfwm` if it is currently running:
    ```sh
    minfwm stop
    ```
 
-2. Build and load the Scripting Addition. Use the repository's build script so it fetches the compatible Yabai source and applies the `minfwm` patches:
+2. Install and load the Scripting Addition:
    ```sh
-   python3 tools/build_yabai_sa.py
-   sudo ./build/yabai-minfwm/bin/yabai --load-sa
+   minfwm load-sa
    ```
+   (Or run `sudo minfwm load-sa` from a terminal.)
 
    > [!NOTE]
    > Loading the Scripting Addition will briefly restart the macOS Dock. This is normal.
 
-   If the daemon reports that transform or pinned-level support is unavailable, verify that the patched binary and addition were built and loaded from this checkout. A standard, unpatched Yabai addition does not satisfy the required handshake.
+   If the daemon reports that transform or pinned-level support is unavailable, re-run `minfwm load-sa` after updating `minfwm`.
 
 3. Start `minfwm`:
    ```sh
    minfwm start
    ```
 
-To ensure `minfwm` starts automatically after reboots, configure your system to load the Scripting Addition on boot (as described in the official Yabai documentation, via `sudoers` and `launchd`).
+To ensure `minfwm-sa` is loaded automatically after reboots, configure `sudoers` / `launchd` to run `minfwm load-sa` at boot, or let `minfwm` prompt for administrator authorization when starting.
 
 ---
 
 ## Uninstallation / Reverting
 
-If you wish to remove the custom Scripting Addition:
+If you wish to remove the Scripting Addition:
 
 ```sh
 minfwm stop
-sudo ./build/yabai-minfwm/bin/yabai --uninstall-sa
+sudo rm -rf /Library/ScriptingAdditions/minfwm.osax
+killall Dock
 ```
 
 ---
@@ -75,4 +76,4 @@ sudo ./build/yabai-minfwm/bin/yabai --uninstall-sa
 - **Dock Restarts**: Loading or updating the Scripting Addition restarts the Dock process.
 - **System Dialogs**: Certain native macOS sheets and alert dialogs are bound to their parent applications and follow standard macOS positioning.
 - **Overview Zoom**: Overview zoom scales down windows visually. Clicking any window returns to 1:1 scale and centers the view.
-- **Temporary Fullscreen**: The shortcut uses the target application's native Fill action and requires macOS 15+ plus an app that exposes that command. It is separate from the Yabai transforms; camera pan or zoom restores the saved window frame.
+- **Temporary Fullscreen**: The shortcut uses the target application's native Fill action and requires macOS 15+ plus an app that exposes that command. It is separate from the SA transforms; camera pan or zoom restores the saved window frame.

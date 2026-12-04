@@ -10,7 +10,7 @@
 ## Installation & Quick Start
 
 > [!IMPORTANT]
-> `minfWM` requires the custom Yabai Scripting Addition to position windows beyond standard display boundaries. Setup requires disabling SIP; see the [Yabai Integration Guide](https://github.com/snusxd/minfwm/wiki/Yabai-Integration).
+> `minfWM` includes a native Scripting Addition (`minfwm-sa`) to position windows beyond standard display boundaries. Setup requires disabling SIP; see the [Scripting Addition Integration Guide](https://github.com/snusxd/minfwm/wiki/Yabai-Integration).
 
 ### Download
 
@@ -37,6 +37,7 @@
 | `minfwm reload` | Reload `~/.config/minfwm/minfwm.toml` |
 | `minfwm list displays` | List connected displays |
 | `minfwm camera move --x 100 --y 0` | Pan the camera via CLI |
+| `minfwm load-sa` | Install and load the native Scripting Addition (requires SIP disabled) |
 | `minfwm disable` | Disable auto-start on login and stop the service |
 
 ## Build from Source
