@@ -19,6 +19,7 @@ struct MinfwmConfig: Equatable {
 
     // [camera]
     var centerOnCmdTab: Bool = true
+    var dragDesktopToPan: Bool = false
     var mouseMovementMultiplier: Double = 1.0
     var trackpadMovementMultiplier: Double = 1.0
     var trackpadInvertX: Bool = false
@@ -46,12 +47,13 @@ struct MinfwmConfig: Equatable {
 
     // [keybinds]
     var keybindSuper: [String] = ["Cmd", "Alt"]
-    var keybindCenterCameraToFocus: [String] = ["Super", "F"]
-    var keybindCenterFocusToCamera: [String] = ["Super", "S"]
-    var keybindTemporarilyFullscreen: [String] = ["Super", "Ctrl", "F"]
-    var keybindDragEverywhere: [String] = ["Super", "Ctrl"]
-    var keybindBookmarksAdd: [String] = ["Super"]
-    var keybindBookmarksGoto: [String] = ["Super", "Shift"]
+    var keybindPan: [[String]] = [["Super", "LMB"]]
+    var keybindCenterCameraToFocus: [[String]] = [["Super", "F"]]
+    var keybindCenterFocusToCamera: [[String]] = [["Super", "S"]]
+    var keybindTemporarilyFullscreen: [[String]] = [["Super", "Ctrl", "F"]]
+    var keybindDragEverywhere: [[String]] = [["Super", "Ctrl"]]
+    var keybindBookmarksAdd: [[String]] = [["Super"]]
+    var keybindBookmarksGoto: [[String]] = [["Super", "Shift"]]
 }
 
 @MainActor
@@ -62,6 +64,7 @@ final class ConfigStore: ObservableObject {
     @Published private(set) var statusMessage: String? = nil
 
     private var serviceProcess: Process?
+    private var rawConfigText: String? = nil
 
     var configURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -78,6 +81,7 @@ final class ConfigStore: ObservableObject {
         guard let text = try? String(contentsOf: configURL, encoding: .utf8) else {
             return
         }
+        rawConfigText = text
         config = Self.parseTOML(text)
     }
 
@@ -85,8 +89,9 @@ final class ConfigStore: ObservableObject {
         do {
             let dir = configURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let toml = Self.serializeTOML(config)
+            let toml = Self.serializeTOML(config, preserving: rawConfigText)
             try toml.write(to: configURL, atomically: true, encoding: .utf8)
+            rawConfigText = toml
             if isServiceRunning {
                 reloadService()
             }
@@ -213,10 +218,8 @@ final class ConfigStore: ObservableObject {
 
             guard let eq = line.firstIndex(of: "=") else { continue }
             let key = line[..<eq].trimmingCharacters(in: .whitespaces)
-            var value = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
-            if let hash = value.firstIndex(of: "#"), !value.hasPrefix("\"") {
-                value = value[..<hash].trimmingCharacters(in: .whitespaces)
-            }
+            let rawValue = String(line[line.index(after: eq)...])
+            let value = stripInlineComment(rawValue).trimmingCharacters(in: .whitespaces)
 
             switch (currentSection, key) {
             case ("window", "enable-window-shadows"): cfg.enableWindowShadows = parseBool(value, cfg.enableWindowShadows)
@@ -231,6 +234,7 @@ final class ConfigStore: ObservableObject {
             case ("zoom", "zoomed-esc-center"): cfg.zoomedEscCenter = parseString(value)
 
             case ("camera", "center-on-cmd-tab"): cfg.centerOnCmdTab = parseBool(value, cfg.centerOnCmdTab)
+            case ("camera", "drag-desktop-to-pan"): cfg.dragDesktopToPan = parseBool(value, cfg.dragDesktopToPan)
             case ("camera", "mouse-movement-multiplier"): cfg.mouseMovementMultiplier = Double(value) ?? cfg.mouseMovementMultiplier
             case ("camera", "trackpad-movement-multiplier"): cfg.trackpadMovementMultiplier = Double(value) ?? cfg.trackpadMovementMultiplier
             case ("camera", "trackpad-invert-x"): cfg.trackpadInvertX = parseBool(value, cfg.trackpadInvertX)
@@ -251,69 +255,221 @@ final class ConfigStore: ObservableObject {
             case ("animations", "speed"): cfg.animationsSpeed = Double(value) ?? cfg.animationsSpeed
 
             case ("keybinds", "super"): cfg.keybindSuper = parseStringArray(value)
-            case ("keybinds", "center-camera-to-focus"): cfg.keybindCenterCameraToFocus = parseStringArray(value)
-            case ("keybinds", "center-focus-to-camera"): cfg.keybindCenterFocusToCamera = parseStringArray(value)
-            case ("keybinds", "temporarily-fullscreen"): cfg.keybindTemporarilyFullscreen = parseStringArray(value)
-            case ("keybinds", "drag-everywhere"): cfg.keybindDragEverywhere = parseStringArray(value)
-            case ("keybinds", "bookmarks-add"): cfg.keybindBookmarksAdd = parseStringArray(value)
-            case ("keybinds", "bookmarks-goto"): cfg.keybindBookmarksGoto = parseStringArray(value)
+            case ("keybinds", "pan"): cfg.keybindPan = parseShortcutList(value)
+            case ("keybinds", "center-camera-to-focus"): cfg.keybindCenterCameraToFocus = parseShortcutList(value)
+            case ("keybinds", "center-focus-to-camera"): cfg.keybindCenterFocusToCamera = parseShortcutList(value)
+            case ("keybinds", "temporarily-fullscreen"): cfg.keybindTemporarilyFullscreen = parseShortcutList(value)
+            case ("keybinds", "drag-everywhere"): cfg.keybindDragEverywhere = parseShortcutList(value)
+            case ("keybinds", "bookmarks-add"): cfg.keybindBookmarksAdd = parseShortcutList(value)
+            case ("keybinds", "bookmarks-goto"): cfg.keybindBookmarksGoto = parseShortcutList(value)
             default: break
             }
         }
         return cfg
     }
 
-    static func serializeTOML(_ c: MinfwmConfig) -> String {
-        """
-        [window]
-        enable-window-shadows = \(c.enableWindowShadows)
-        overscan-buffer-px = \(c.overscanBufferPx)
-        whitelist = \(formatArray(c.whitelist))
-        spawn-behavior = "\(c.spawnBehavior)"
+    static func serializeTOML(_ c: MinfwmConfig, preserving existing: String? = nil) -> String {
+        let sections = sectionsAndEntries(for: c)
+        guard let existing, !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return sections.map { section in
+                let header = "[\(section.name)]"
+                let body = section.entries.map { "\($0.key) = \($0.value)" }.joined(separator: "\n")
+                return "\(header)\n\(body)"
+            }.joined(separator: "\n\n") + "\n"
+        }
 
-        [zoom]
-        invert-zoom-scroll-direction = \(c.invertZoomScrollDirection)
-        track-invert-zoom-direction = \(c.trackInvertZoomDirection)
-        rewind-on-focus = \(c.rewindOnFocus)
-        overview-previews = \(c.overviewPreviews)
-        zoomed-esc-center = "\(c.zoomedEscCenter)"
+        // Build lookup: section -> [key: value] and ordered keys per section
+        var entryValues: [String: [String: String]] = [:]
+        var sectionOrder: [String: [String]] = [:]
+        for sec in sections {
+            var map: [String: String] = [:]
+            var keys: [String] = []
+            for entry in sec.entries {
+                map[entry.key] = entry.value
+                keys.append(entry.key)
+            }
+            entryValues[sec.name] = map
+            sectionOrder[sec.name] = keys
+        }
 
-        [camera]
-        center-on-cmd-tab = \(c.centerOnCmdTab)
-        mouse-movement-multiplier = \(String(format: "%.2f", c.mouseMovementMultiplier))
-        trackpad-movement-multiplier = \(String(format: "%.2f", c.trackpadMovementMultiplier))
-        trackpad-invert-x = \(c.trackpadInvertX)
-        trackpad-invert-y = \(c.trackpadInvertY)
+        var writtenKeys: [String: Set<String>] = [:]
+        var seenSections: Set<String> = []
+        var outputLines: [String] = []
 
-        [snap]
-        enable = \(c.snapEnable)
-        threshold = \(c.snapThreshold)
-        vertical-tuning = "\(c.snapVerticalTuning)"
-        horizontal-tuning = "\(c.snapHorizontalTuning)"
+        let inputLines = existing.components(separatedBy: "\n")
+        let hadTrailingNewline = existing.hasSuffix("\n")
+        let linesToProcess = hadTrailingNewline ? Array(inputLines.dropLast()) : inputLines
 
-        [display]
-        multi-display-mode = "\(c.multiDisplayMode)"
-        ignored-displays = \(formatArray(c.ignoredDisplays))
+        var currentSection = ""
+        // Index in outputLines right after the last key=value (or section header) in currentSection
+        var sectionInsertIndex: Int? = nil
 
-        [bookmarks]
-        save-focus = \(c.bookmarksSaveFocus)
+        func flushMissingKeys(for section: String) {
+            guard !section.isEmpty,
+                  let orderedKeys = sectionOrder[section],
+                  let values = entryValues[section]
+            else { return }
 
-        [pins]
-        always-on-top = \(c.pinsAlwaysOnTop)
+            let alreadyWritten = writtenKeys[section] ?? []
+            let missing = orderedKeys.filter { !alreadyWritten.contains($0) }
+            guard !missing.isEmpty else { return }
 
-        [animations]
-        enable = \(c.animationsEnable)
-        speed = \(String(format: "%.2f", c.animationsSpeed))
+            let linesToInsert = missing.compactMap { key -> String? in
+                guard let val = values[key] else { return nil }
+                return "\(key) = \(val)"
+            }
+            let idx = sectionInsertIndex ?? outputLines.count
+            outputLines.insert(contentsOf: linesToInsert, at: idx)
+            for key in missing {
+                writtenKeys[section, default: []].insert(key)
+            }
+        }
 
-        [keybinds]
-        super = \(formatArray(c.keybindSuper))
-        center-camera-to-focus = \(formatArray(c.keybindCenterCameraToFocus))
-        center-focus-to-camera = \(formatArray(c.keybindCenterFocusToCamera))
-        temporarily-fullscreen = \(formatArray(c.keybindTemporarilyFullscreen))
-        drag-everywhere = \(formatArray(c.keybindDragEverywhere))
-        bookmarks-add = \(formatArray(c.keybindBookmarksAdd))
-        bookmarks-goto = \(formatArray(c.keybindBookmarksGoto))
-        """
+        for rawLine in linesToProcess {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+
+            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+                flushMissingKeys(for: currentSection)
+                currentSection = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                seenSections.insert(currentSection)
+                outputLines.append(rawLine)
+                sectionInsertIndex = outputLines.count
+                continue
+            }
+
+            if !trimmed.isEmpty && !trimmed.hasPrefix("#"),
+               let eq = rawLine.firstIndex(of: "=") {
+                let keyPart = rawLine[..<eq]
+                let key = keyPart.trimmingCharacters(in: .whitespaces)
+                let leadingSpaces = String(keyPart.prefix(while: { $0.isWhitespace }))
+
+                if let newValue = entryValues[currentSection]?[key] {
+                    let afterEq = String(rawLine[rawLine.index(after: eq)...])
+                    let inlineComment = extractInlineComment(afterEq)
+                    let updated = "\(leadingSpaces)\(key) = \(newValue)\(inlineComment)"
+                    outputLines.append(updated)
+                    writtenKeys[currentSection, default: []].insert(key)
+                    sectionInsertIndex = outputLines.count
+                    continue
+                }
+            }
+
+            outputLines.append(rawLine)
+            // Keep sectionInsertIndex at the last non-blank, non-comment content line if we haven't seen keys,
+            // or if it's a key=value line not in our map.
+            if !trimmed.isEmpty && !trimmed.hasPrefix("#") {
+                sectionInsertIndex = outputLines.count
+            }
+        }
+
+        flushMissingKeys(for: currentSection)
+
+        // Append any completely missing sections at the end
+        for sec in sections where !seenSections.contains(sec.name) {
+            if let last = outputLines.last, !last.trimmingCharacters(in: .whitespaces).isEmpty {
+                outputLines.append("")
+            }
+            outputLines.append("[\(sec.name)]")
+            for entry in sec.entries {
+                outputLines.append("\(entry.key) = \(entry.value)")
+            }
+        }
+
+        return outputLines.joined(separator: "\n") + (hadTrailingNewline ? "\n" : "")
+    }
+
+    private static func sectionsAndEntries(for c: MinfwmConfig) -> [(name: String, entries: [(key: String, value: String)])] {
+        [
+            ("window", [
+                ("enable-window-shadows", "\(c.enableWindowShadows)"),
+                ("overscan-buffer-px", "\(c.overscanBufferPx)"),
+                ("whitelist", formatArray(c.whitelist)),
+                ("spawn-behavior", "\"\(c.spawnBehavior)\""),
+            ]),
+            ("zoom", [
+                ("invert-zoom-scroll-direction", "\(c.invertZoomScrollDirection)"),
+                ("track-invert-zoom-direction", "\(c.trackInvertZoomDirection)"),
+                ("rewind-on-focus", "\(c.rewindOnFocus)"),
+                ("overview-previews", "\(c.overviewPreviews)"),
+                ("zoomed-esc-center", "\"\(c.zoomedEscCenter)\""),
+            ]),
+            ("camera", [
+                ("center-on-cmd-tab", "\(c.centerOnCmdTab)"),
+                ("drag-desktop-to-pan", "\(c.dragDesktopToPan)"),
+                ("mouse-movement-multiplier", String(format: "%.2f", c.mouseMovementMultiplier)),
+                ("trackpad-movement-multiplier", String(format: "%.2f", c.trackpadMovementMultiplier)),
+                ("trackpad-invert-x", "\(c.trackpadInvertX)"),
+                ("trackpad-invert-y", "\(c.trackpadInvertY)"),
+            ]),
+            ("snap", [
+                ("enable", "\(c.snapEnable)"),
+                ("threshold", "\(c.snapThreshold)"),
+                ("vertical-tuning", "\"\(c.snapVerticalTuning)\""),
+                ("horizontal-tuning", "\"\(c.snapHorizontalTuning)\""),
+            ]),
+            ("display", [
+                ("multi-display-mode", "\"\(c.multiDisplayMode)\""),
+                ("ignored-displays", formatArray(c.ignoredDisplays)),
+            ]),
+            ("bookmarks", [
+                ("save-focus", "\(c.bookmarksSaveFocus)"),
+            ]),
+            ("pins", [
+                ("always-on-top", "\(c.pinsAlwaysOnTop)"),
+            ]),
+            ("animations", [
+                ("enable", "\(c.animationsEnable)"),
+                ("speed", String(format: "%.2f", c.animationsSpeed)),
+            ]),
+            ("keybinds", [
+                ("super", formatArray(c.keybindSuper)),
+                ("pan", formatShortcutList(c.keybindPan)),
+                ("center-camera-to-focus", formatShortcutList(c.keybindCenterCameraToFocus)),
+                ("center-focus-to-camera", formatShortcutList(c.keybindCenterFocusToCamera)),
+                ("temporarily-fullscreen", formatShortcutList(c.keybindTemporarilyFullscreen)),
+                ("drag-everywhere", formatShortcutList(c.keybindDragEverywhere)),
+                ("bookmarks-add", formatShortcutList(c.keybindBookmarksAdd)),
+                ("bookmarks-goto", formatShortcutList(c.keybindBookmarksGoto)),
+            ]),
+        ]
+    }
+
+    private static func stripInlineComment(_ s: String) -> String {
+        guard let hashIdx = inlineCommentStart(in: s) else { return s }
+        return String(s[..<hashIdx])
+    }
+
+    private static func extractInlineComment(_ s: String) -> String {
+        guard let hashIdx = inlineCommentStart(in: s) else { return "" }
+        let beforeHash = s[..<hashIdx]
+        let trailingSpaces = String(beforeHash.reversed().prefix(while: { $0.isWhitespace }).reversed())
+        let prefix = trailingSpaces.isEmpty ? " " : trailingSpaces
+        return prefix + String(s[hashIdx...])
+    }
+
+    private static func inlineCommentStart(in s: String) -> String.Index? {
+        var inDoubleQuote = false
+        var inSingleQuote = false
+        var escaped = false
+        for idx in s.indices {
+            let ch = s[idx]
+            if escaped {
+                escaped = false
+                continue
+            }
+            if ch == "\\" && inDoubleQuote {
+                escaped = true
+                continue
+            }
+            if ch == "\"" && !inSingleQuote {
+                inDoubleQuote.toggle()
+            } else if ch == "'" && !inDoubleQuote {
+                inSingleQuote.toggle()
+            } else if ch == "#" && !inDoubleQuote && !inSingleQuote {
+                return idx
+            }
+        }
+        return nil
     }
 
     private static func parseBool(_ s: String, _ fallback: Bool) -> Bool {
@@ -327,14 +483,77 @@ final class ConfigStore: ObservableObject {
     }
 
     private static func parseStringArray(_ s: String) -> [String] {
-        let inner = s.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+        let trimmed = s.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("[") && trimmed.hasSuffix("]") else {
+            return []
+        }
+        let inner = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
         if inner.isEmpty { return [] }
         return inner.split(separator: ",").map {
             $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
         }.filter { !$0.isEmpty }
     }
 
+    static func parseShortcutList(_ s: String) -> [[String]] {
+        let trimmed = s.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("[") && trimmed.hasSuffix("]") else {
+            return []
+        }
+        let inner = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+        if inner.isEmpty { return [] }
+
+        if inner.hasPrefix("[") {
+            var result: [[String]] = []
+            var inDoubleQuote = false
+            var inSingleQuote = false
+            var escaped = false
+            var groupStart: String.Index? = nil
+
+            for idx in inner.indices {
+                let ch = inner[idx]
+                if escaped {
+                    escaped = false
+                    continue
+                }
+                if ch == "\\" && inDoubleQuote {
+                    escaped = true
+                    continue
+                }
+                if ch == "\"" && !inSingleQuote {
+                    inDoubleQuote.toggle()
+                } else if ch == "'" && !inDoubleQuote {
+                    inSingleQuote.toggle()
+                } else if !inDoubleQuote && !inSingleQuote {
+                    if ch == "[" && groupStart == nil {
+                        groupStart = idx
+                    } else if ch == "]", let start = groupStart {
+                        let group = String(inner[start...idx])
+                        let parsed = parseStringArray(group)
+                        if !parsed.isEmpty {
+                            result.append(parsed)
+                        }
+                        groupStart = nil
+                    }
+                }
+            }
+            return result
+        }
+
+        let single = parseStringArray(trimmed)
+        return single.isEmpty ? [] : [single]
+    }
+
     private static func formatArray(_ items: [String]) -> String {
         "[" + items.map { "\"\($0)\"" }.joined(separator: ", ") + "]"
+    }
+
+    static func formatShortcutList(_ shortcuts: [[String]]) -> String {
+        if shortcuts.isEmpty {
+            return "[]"
+        }
+        if shortcuts.count == 1 {
+            return formatArray(shortcuts[0])
+        }
+        return "[" + shortcuts.map { formatArray($0) }.joined(separator: ", ") + "]"
     }
 }

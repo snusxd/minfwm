@@ -509,6 +509,10 @@ struct SettingsView: View {
                 Toggle("", isOn: $store.config.centerOnCmdTab).labelsHidden().toggleStyle(.switch)
             }
             SoftDivider()
+            SettingsRow(title: "Drag desktop to pan", subtitle: "Left-drag empty desktop wallpaper to pan the camera") {
+                Toggle("", isOn: $store.config.dragDesktopToPan).labelsHidden().toggleStyle(.switch)
+            }
+            SoftDivider()
             SettingsRow(title: "Mouse movement multiplier", subtitle: "2.0 is twice as fast; 0.5 is half speed") {
                 HStack(spacing: 10) {
                     Slider(value: roundedBinding($store.config.mouseMovementMultiplier, step: 0.1), in: 0.2...4.0)
@@ -638,22 +642,25 @@ struct SettingsView: View {
             SettingsCard(title: "Keybinds") {
                 keybindRow("Super modifier", binding: $store.config.keybindSuper, modifiersOnly: true, collapseSuper: false)
                 SoftDivider()
-                keybindRow("Center camera to focus", binding: $store.config.keybindCenterCameraToFocus, modifiersOnly: false)
+                multiKeybindRow("Pan camera", binding: $store.config.keybindPan, modifiersOnly: false, allowMouseButtons: true)
                 SoftDivider()
-                keybindRow("Center focus to camera", binding: $store.config.keybindCenterFocusToCamera, modifiersOnly: false)
+                multiKeybindRow("Center camera to focus", binding: $store.config.keybindCenterCameraToFocus, modifiersOnly: false)
                 SoftDivider()
-                keybindRow("Temporarily fullscreen", binding: $store.config.keybindTemporarilyFullscreen, modifiersOnly: false)
+                multiKeybindRow("Center focus to camera", binding: $store.config.keybindCenterFocusToCamera, modifiersOnly: false)
                 SoftDivider()
-                keybindRow("Drag everywhere", binding: $store.config.keybindDragEverywhere, modifiersOnly: true)
+                multiKeybindRow("Temporarily fullscreen", binding: $store.config.keybindTemporarilyFullscreen, modifiersOnly: false)
                 SoftDivider()
-                keybindRow("Add bookmark", binding: $store.config.keybindBookmarksAdd, modifiersOnly: true)
+                multiKeybindRow("Drag everywhere", binding: $store.config.keybindDragEverywhere, modifiersOnly: true)
                 SoftDivider()
-                keybindRow("Go to bookmark", binding: $store.config.keybindBookmarksGoto, modifiersOnly: true)
+                multiKeybindRow("Add bookmark", binding: $store.config.keybindBookmarksAdd, modifiersOnly: true)
+                SoftDivider()
+                multiKeybindRow("Go to bookmark", binding: $store.config.keybindBookmarksGoto, modifiersOnly: true)
             }
 
             Button("Restore to Default") {
                 let defaults = MinfwmConfig()
                 store.config.keybindSuper = defaults.keybindSuper
+                store.config.keybindPan = defaults.keybindPan
                 store.config.keybindCenterCameraToFocus = defaults.keybindCenterCameraToFocus
                 store.config.keybindCenterFocusToCamera = defaults.keybindCenterFocusToCamera
                 store.config.keybindTemporarilyFullscreen = defaults.keybindTemporarilyFullscreen
@@ -676,6 +683,22 @@ struct SettingsView: View {
                 keys: binding,
                 superModifiers: collapseSuper ? store.config.keybindSuper : [],
                 modifiersOnly: modifiersOnly
+            )
+        }
+    }
+
+    private func multiKeybindRow(
+        _ title: String,
+        binding: Binding<[[String]]>,
+        modifiersOnly: Bool,
+        allowMouseButtons: Bool = false
+    ) -> some View {
+        SettingsRow(title: title) {
+            MultiShortcutRecorderView(
+                shortcuts: binding,
+                superModifiers: store.config.keybindSuper,
+                modifiersOnly: modifiersOnly,
+                allowMouseButtons: allowMouseButtons
             )
         }
     }
