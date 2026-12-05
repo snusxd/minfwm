@@ -10,7 +10,7 @@
 ## Installation & Quick Start
 
 > [!IMPORTANT]
-> `minfWM` includes a native Scripting Addition (`minfwm-sa`) to position windows beyond standard display boundaries. Setup requires disabling SIP; see the [Scripting Addition Integration Guide](https://github.com/snusxd/minfwm/wiki/Yabai-Integration).
+> `minfWM` includes a native Scripting Addition (`minfwm-sa`) to position windows beyond standard display boundaries. Setup requires disabling SIP; see the [Scripting Addition Integration Guide](https://github.com/snusxd/minfwm/wiki/Scripting-Addition).
 
 ### Download
 

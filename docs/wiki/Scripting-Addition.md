@@ -10,7 +10,7 @@ By default, macOS WindowServer strictly confines application windows to the usab
 - Windows cannot normally be positioned above the top menu bar or far outside the visible screen.
 - macOS Accessibility APIs alone cannot smoothly translate or scale windows for aerial canvas overviews.
 
-The `minfwm-sa` Scripting Addition injects lightweight code into macOS WindowServer/Dock. `minfwm` uses its transform support to move and scale windows beyond normal screen bounds and its pinned-level support to keep pinned and temporarily maximized windows above other windows. The daemon checks both capabilities during startup and exits if the loaded addition is unavailable or incompatible.
+The `minfwm-sa` Scripting Addition (v1.1.0) injects lightweight code into macOS WindowServer/Dock. `minfwm` uses its transform and batch-transform support to move and scale windows beyond normal screen bounds and its pinned-level support to keep pinned and temporarily maximized windows above other windows. The daemon checks capabilities during startup and exits if the loaded addition is unavailable or incompatible.
 
 ---
 
@@ -25,14 +25,14 @@ Because macOS protects system processes, loading any Scripting Addition requires
    ```sh
    csrutil disable
    ```
-   *(Or for minimal SIP configuration, see Yabai's documentation on configuring specific SIP flags).*
+   *(Or configure minimal SIP flags as required for Scripting Addition injection into Dock).*
 5. Restart your Mac.
 
 ---
 
 ## Installing and Loading the Scripting Addition
 
-`minfwm` embeds the Scripting Addition payload directly in the `minfwm` binary and installs it to `/Library/ScriptingAdditions/minfwm.osax`.
+`minfwm` embeds the Scripting Addition payload directly in the `minfwm` binary, installs it to `/Library/ScriptingAdditions/minfwm.osax`, and communicates over `/tmp/minfwm-sa_<user>.socket`.
 
 1. Stop `minfwm` if it is currently running:
    ```sh

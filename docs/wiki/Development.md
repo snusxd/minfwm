@@ -41,7 +41,7 @@ You can build and run individual test suites for faster development iterations:
 | --- | --- | --- |
 | **Core Geometry & Snap** | `cmake --build build --target minfwm_geometry_tests` | `ctest --test-dir build -R geometry` |
 | **IPC & Protocol** | `cmake --build build --target minfwm_ipc_tests` | `ctest --test-dir build -R ipc` |
-| **Yabai SA Integration** | `cmake --build build --target minfwm_yabai_sa_tests` | `ctest --test-dir build -R yabai` |
+| **Native SA Integration** | `cmake --build build --target minfwm_yabai_sa_tests` | `ctest --test-dir build -R yabai` |
 
 ---
 

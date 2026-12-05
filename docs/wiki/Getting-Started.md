@@ -6,7 +6,7 @@ This guide walks you through setting up and using `minfwm`.
 
 1. **macOS 14 (Sonoma) or newer**.
 2. **Disabled System Integrity Protection (SIP)**: Required to load the built-in `minfwm-sa` Scripting Addition.
-3. **Loaded `minfwm-sa` Scripting Addition**: Provides low-level window transforms for smooth offscreen positioning. Run `minfwm load-sa` or follow the [Scripting Addition Integration Guide](https://github.com/snusxd/minfwm/wiki/Yabai-Integration).
+3. **Loaded `minfwm-sa` Scripting Addition**: Provides low-level window transforms for smooth offscreen positioning. Run `minfwm load-sa` or follow the [Scripting Addition Integration Guide](https://github.com/snusxd/minfwm/wiki/Scripting-Addition).
 4. **Accessibility Permission**: `minfwm` needs Accessibility access to track windows and mouse/keyboard events.
 
 Screen Recording permission is optional. Grant it if you want static thumbnails for distant windows in overview mode (`[zoom] overview-previews = true`, the default). Without access, the daemon continues with live windows. See [Configuration](https://github.com/snusxd/minfwm/wiki/Configuration) for preview behavior and troubleshooting.
