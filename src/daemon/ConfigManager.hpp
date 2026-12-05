@@ -52,6 +52,7 @@ public:
 
     bool load(std::string* error = nullptr);
     ConfigSnapshot snapshot() const;
+    const ConfigSnapshot& current() const noexcept { return m_snapshot; }
 
     static bool parseText(std::string_view text, ConfigSnapshot& out, std::string& error);
 

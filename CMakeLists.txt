@@ -289,6 +289,10 @@ if(BUILD_TESTING)
     target_link_libraries(minfwm_overview_zorder_tests PRIVATE minfwm_core)
     add_test(NAME minfwm_overview_zorder_tests COMMAND minfwm_overview_zorder_tests)
 
+    add_executable(minfwm_window_space_policy_tests tests/WindowSpacePolicyTests.cpp)
+    target_link_libraries(minfwm_window_space_policy_tests PRIVATE minfwm_core)
+    add_test(NAME minfwm_window_space_policy_tests COMMAND minfwm_window_space_policy_tests)
+
     add_executable(minfwm_window_pool_tests tests/WindowPoolTests.mm)
     target_link_libraries(minfwm_window_pool_tests PRIVATE minfwm_window_pool)
     add_test(NAME minfwm_window_pool_tests COMMAND minfwm_window_pool_tests)

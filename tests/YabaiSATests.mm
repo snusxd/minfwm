@@ -4,6 +4,7 @@
 #include "WindowRenderer.hpp"
 #include "../src/sa/common.h"
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -72,7 +73,7 @@ class FakeSAServer final {
 public:
     FakeSAServer(bool invalidAck, bool delayAck, uint32_t attributes = MINFWM_SA_CAP_WINDOW_FOCUS,
                  bool eofAck = false, std::string version = MINFWM_SA_VERSION, bool truncated = false,
-                 int commands = 1) {
+                 int commands = 1, bool persistent = false, int dropAfter = 0, int failAtCommand = 0) {
         char pathTemplate[] = "/tmp/minfwm-sa-test-XXXXXX";
         const int placeholder = ::mkstemp(pathTemplate);
         if (placeholder == -1) return;
@@ -95,9 +96,10 @@ public:
             return;
         }
 
-        m_worker = std::thread([this, invalidAck, delayAck, attributes, eofAck, version, truncated, commands] {
+        m_worker = std::thread([this, invalidAck, delayAck, attributes, eofAck, version, truncated, commands, persistent, dropAfter, failAtCommand] {
             int handshakeFd = ::accept(m_listenFd, nullptr, nullptr);
             if (handshakeFd == -1) return;
+            ++m_connections;
 
             std::uint8_t handshakeRequest[3]{};
             const bool requestReceived = readExact(handshakeFd, handshakeRequest, sizeof(handshakeRequest));
@@ -111,13 +113,23 @@ public:
             ::close(handshakeFd);
 
             // A rejected handshake must not leave a test blocked in accept().
+            int commandFd = -1;
+            int cmdsOnConn = 0;
             for (int command = 0; command < commands; ++command) {
-            pollfd listener{m_listenFd, POLLIN, 0};
-            if (::poll(&listener, 1, 500) <= 0) return;
-            int commandFd = ::accept(m_listenFd, nullptr, nullptr);
-            if (commandFd == -1) return;
-            std::uint8_t lengthBytes[2]{};
-            if (readExact(commandFd, lengthBytes, sizeof(lengthBytes))) {
+                if (commandFd == -1) {
+                    pollfd listener{m_listenFd, POLLIN, 0};
+                    if (::poll(&listener, 1, 500) <= 0) return;
+                    commandFd = ::accept(m_listenFd, nullptr, nullptr);
+                    if (commandFd == -1) return;
+                    ++m_connections;
+                    cmdsOnConn = 0;
+                }
+                std::uint8_t lengthBytes[2]{};
+                if (!readExact(commandFd, lengthBytes, sizeof(lengthBytes))) {
+                    ::close(commandFd);
+                    commandFd = -1;
+                    continue;
+                }
                 const size_t payloadLength = static_cast<size_t>(lengthBytes[0]) |
                                              (static_cast<size_t>(lengthBytes[1]) << 8U);
                 std::vector<std::uint8_t> payload(payloadLength);
@@ -129,12 +141,17 @@ public:
                 if (delayAck) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(250));
                 } else if (!eofAck) {
-                    const std::uint8_t ack = invalidAck ? 1 : 0;
+                    const bool failThis = invalidAck || (failAtCommand > 0 && command + 1 == failAtCommand);
+                    const std::uint8_t ack = failThis ? 1 : 0;
                     writeAll(commandFd, &ack, sizeof(ack));
                 }
+                ++cmdsOnConn;
+                if (!persistent || (dropAfter > 0 && cmdsOnConn >= dropAfter)) {
+                    ::close(commandFd);
+                    commandFd = -1;
+                }
             }
-            ::close(commandFd);
-            }
+            if (commandFd != -1) ::close(commandFd);
         });
     }
 
@@ -149,6 +166,7 @@ public:
 
     [[nodiscard]] bool ready() const { return m_listenFd != -1; }
     [[nodiscard]] const std::string& path() const { return m_path; }
+    int connections() const { return m_connections.load(); }
     std::vector<uint8_t> opcodes() {
         std::lock_guard lock(m_commandsMutex);
         return m_opcodes;
@@ -160,6 +178,7 @@ private:
     std::thread m_worker;
     std::mutex m_commandsMutex;
     std::vector<uint8_t> m_opcodes;
+    std::atomic<int> m_connections{0};
 };
 
 void testMovementWithoutFocusCapability() {
@@ -336,23 +355,36 @@ void testAbsoluteTransforms() {
     }
 
     {
-        FakeSAServer server(false, false, 0x180, false, MINFWM_SA_VERSION, false, 3);
-        bool readback = false;
-        minfwm::YabaiSABackend sa(server.path(), [&](AXUIElementRef, uint32_t, int, int) { return readback; });
+        FakeSAServer server(false, false, 0x180, true, MINFWM_SA_VERSION, false, 2);
+        int checkCalls = 0;
+        minfwm::YabaiSABackend sa(server.path(), [&](AXUIElementRef, uint32_t, int, int) {
+            ++checkCalls;
+            return true;
+        });
         expect(sa.initialize(), "native interaction initializes transform backend");
         expect(!sa.movePreservingTransform(nullptr, 42, -200, 100).succeeded() && sa.hasTransform(42),
                "uncertain interactive presentation retains transform ownership");
-        expect(server.opcodes() == std::vector<uint8_t>{0x14},
-               "interactive readback failure sends no reset exposing native coordinates");
-        readback = true;
-        expect(sa.movePreservingTransform(nullptr, 42, -200, 100).succeeded(),
-               "interactive presentation recovers without a reset between frames");
-        expect(sa.resetTransform(42).succeeded() && server.opcodes() == std::vector<uint8_t>{0x14, 0x14, 0x15},
+        expect(server.opcodes() == std::vector<uint8_t>{0x14} && checkCalls == 0,
+               "interactive ACK failure sends no reset and skips readback");
+        (void)sa.resetTransform(42);
+    }
+
+    {
+        FakeSAServer server(false, false, 0x180, false, MINFWM_SA_VERSION, false, 3, true);
+        int checkCalls = 0;
+        minfwm::YabaiSABackend sa(server.path(), [&](AXUIElementRef, uint32_t, int, int) {
+            ++checkCalls;
+            return false;
+        });
+        expect(sa.initialize(), "hot preserving path initializes transform backend");
+        expect(sa.movePreservingTransform(nullptr, 42, -200, 100).succeeded() && checkCalls == 0,
+               "hot movePreservingTransform skips synchronous readback when SA ACK succeeds");
+        expect(sa.resetTransform(42).succeeded() && server.opcodes() == std::vector<uint8_t>{0x14, 0x15},
                "preserved interactive transform is still explicitly cleanable");
     }
 
     {
-        FakeSAServer server(false, false, 0x180, false, MINFWM_SA_VERSION, false, 3);
+        FakeSAServer server(false, false, 0x180, false, MINFWM_SA_VERSION, false, 3, true, 0, 2);
         bool matches = true;
         minfwm::YabaiSABackend sa(server.path(), [&](AXUIElementRef, uint32_t, int, int) { return matches; });
         expect(sa.initialize(), "delayed presentation verification initializes SA backend");
@@ -374,16 +406,16 @@ void testAbsoluteTransforms() {
     }
 
     {
-        FakeSAServer server(false, false, 0x380, false, MINFWM_SA_VERSION, false, 3);
-        bool readback = false;
-        minfwm::YabaiSABackend sa(server.path(), [&](AXUIElementRef, uint32_t, int, int) { return readback; });
+        FakeSAServer server(false, false, 0x380, false, MINFWM_SA_VERSION, false, 3, true);
+        int checkCalls = 0;
+        minfwm::YabaiSABackend sa(server.path(), [&](AXUIElementRef, uint32_t, int, int) {
+            ++checkCalls;
+            return false;
+        });
         expect(sa.initialize(), "scaled native interaction initializes overview backend");
-        expect(!sa.presentOverviewPreservingTransform(nullptr, 42, -200, 100, .5f).succeeded() && sa.hasTransform(42),
-               "failed scaled presentation retains transform ownership");
-        expect(server.opcodes() == std::vector<uint8_t>{0x16}, "scaled native interaction never resets after uncertain readback");
-        readback = true;
-        expect(sa.presentOverviewPreservingTransform(nullptr, 42, -200, 100, .5f).succeeded(), "scaled presentation retries successfully");
-        expect(sa.resetTransform(42).succeeded() && server.opcodes() == std::vector<uint8_t>{0x16, 0x16, 0x15},
+        expect(sa.presentOverviewPreservingTransform(nullptr, 42, -200, 100, .5f).succeeded() && checkCalls == 0,
+               "hot presentOverviewPreservingTransform skips synchronous readback when SA ACK succeeds");
+        expect(sa.resetTransform(42).succeeded() && server.opcodes() == std::vector<uint8_t>{0x16, 0x15},
                "retained scaled presentation remains explicitly cleanable");
     }
 
@@ -397,13 +429,14 @@ void testAbsoluteTransforms() {
         (void)sa.resetTransform(42);
     }
 
-    for (const auto version : {"1.0.1", "1.0.0"}) {
+    for (const auto version : {"1.0.0", "1.0.1", "1.1.0", "1.2.0", "2.0.0"}) {
         FakeSAServer server(false, false, 0x180, false, version);
         minfwm::YabaiSA sa(server.path());
-        expect(sa.handshake(), "transform capability handshake is complete");
-        const bool extension = std::string(version) == MINFWM_SA_VERSION;
-        expect(sa.supportsTransforms() == extension, "extension requires both exact version and capability");
-        if (extension) expect(sa.transformWindow(42, -100, -120), "absolute translation accepts an explicit zero ACK");
+        const bool expected = std::string(version).rfind("1.0.", 0) == 0 ||
+                              std::string(version).rfind("1.1.", 0) == 0;
+        expect(sa.handshake() == expected && sa.supportsTransforms() == expected,
+               "1.0.x and 1.1.x handshake versions are accepted and newer families rejected");
+        if (expected) expect(sa.transformWindow(42, -100, -120), "absolute translation accepts an explicit zero ACK");
         else expect(!sa.transformWindow(42, 0, 0), "mismatched version never receives extension commands");
     }
     {
@@ -434,8 +467,145 @@ void testAbsoluteTransforms() {
         window.originalPhysicalRect = minfwm::core::Rect{100, 100, 640, 480};
         window.layerAttempted = true;
         expect(!renderer.render(window, {100, -200, 640, 480}, 1).succeeded() &&
-               ax.moveCalls == 0 && !sa.hasTransform(42),
-               "failed above-bar transform is rejected without an AX move to a clamped position");
+               ax.moveCalls == 0 && sa.hasTransform(42),
+               "failed above-bar transform readback preserves transform without AX move or snap-back");
+    }
+}
+
+void testPersistentSocketAndReconnect() {
+    {
+        FakeSAServer server(false, false, MINFWM_SA_CAP_ALL, false, MINFWM_SA_VERSION, false, 3, true);
+        minfwm::YabaiSA sa(server.path());
+        expect(sa.handshake(), "persistent socket handshake succeeds");
+        expect(sa.transformWindow(42, 100, -200), "first persistent transform succeeds");
+        expect(sa.overviewWindow(43, 300, -100, 500), "second persistent overview succeeds");
+        expect(sa.resetTransform(42), "third persistent reset succeeds");
+        expect(server.connections() == 2, "all three commands reuse a single persistent socket connection");
+        expect(server.opcodes() == std::vector<uint8_t>{0x14, 0x16, 0x15},
+               "persistent socket delivers all opcodes in order");
+    }
+    {
+        FakeSAServer server(false, false, MINFWM_SA_CAP_ALL, false, MINFWM_SA_VERSION, false, 2, true, 1);
+        minfwm::YabaiSA sa(server.path());
+        expect(sa.handshake(), "reconnect test handshake succeeds");
+        expect(sa.transformWindow(42, 100, -200), "initial command before server drop succeeds");
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        expect(sa.transformWindow(42, 120, -220), "client automatically reconnects after server drops persistent socket");
+        expect(server.connections() == 3, "reconnect opens a fresh command connection after drop");
+    }
+}
+
+void testFrameBatch() {
+    expect(minfwm::YabaiSA::encodeTransformBatchPacket(
+               123, {{42, -100, -120, 1000}, {43, 400, -100, 500}}),
+           {39, 0, MINFWM_SA_OP_TRANSFORM_BATCH,
+            123, 0, 0, 0,
+            2, 0,
+            42, 0, 0, 0, 0x9c, 0xff, 0xff, 0xff, 0x88, 0xff, 0xff, 0xff, 0xe8, 3, 0, 0,
+            43, 0, 0, 0, 0x90, 1, 0, 0, 0x9c, 0xff, 0xff, 0xff, 0xf4, 1, 0, 0},
+           "batch transform packet encodes owner, count, and entries");
+
+    {
+        FakeSAServer server(false, false, MINFWM_SA_CAP_ALL, false, MINFWM_SA_VERSION, false, 3, true);
+        int checkCalls = 0;
+        minfwm::YabaiSABackend sa(server.path(), [&](AXUIElementRef, uint32_t, int, int) {
+            ++checkCalls;
+            return true;
+        });
+        expect(sa.initialize() && sa.supportsBatch(), "MINFWM_SA_CAP_ALL enables frame batching");
+        sa.beginFrameBatch();
+        expect(sa.movePreservingTransform(nullptr, 42, -100, -120).succeeded(), "batch queues movePreservingTransform");
+        expect(sa.presentOverviewPreservingTransform(nullptr, 43, 400, -100, 0.5f).succeeded(),
+               "batch queues presentOverviewPreservingTransform");
+        sa.endFrameBatch();
+        expect(server.opcodes() == std::vector<uint8_t>{MINFWM_SA_OP_TRANSFORM_BATCH} && checkCalls == 0,
+               "endFrameBatch flushes a single TRANSFORM_BATCH packet without synchronous readback");
+        expect(sa.hasTransform(42) && sa.hasTransform(43), "batched windows are tracked as transformed");
+        expect(sa.resetTransform(42).succeeded() && sa.resetTransform(43).succeeded(),
+               "batched windows remain individually cleanable");
+    }
+
+    {
+        FakeSAServer server(false, false, MINFWM_SA_CAP_ALL, false, MINFWM_SA_VERSION, false, 5, true);
+        minfwm::YabaiSABackend sa(server.path(), [](AXUIElementRef, uint32_t, int, int) { return true; });
+        expect(sa.initialize() && sa.supportsBatch(), "mid-batch ordering test enables batching");
+        sa.beginFrameBatch();
+        expect(sa.movePreservingTransform(nullptr, 42, -100, -120).succeeded(), "mid-batch queues first transform");
+        expect(sa.setLayer(nullptr, 42, 11).succeeded(), "mid-batch setLayer succeeds");
+        expect(sa.movePreservingTransform(nullptr, 43, 200, -100).succeeded(), "batch remains open after mid-batch flush");
+        expect(sa.resetTransform(42).succeeded(), "mid-batch resetTransform succeeds");
+        sa.endFrameBatch();
+        expect(server.opcodes() == std::vector<uint8_t>{
+                   MINFWM_SA_OP_TRANSFORM_BATCH,
+                   MINFWM_SA_OP_WINDOW_LAYER,
+                   MINFWM_SA_OP_TRANSFORM_BATCH,
+                   MINFWM_SA_OP_RESET_TRANSFORM},
+               "mid-batch non-batched ops flush pending batch before executing and keep batch mode active");
+        expect(sa.resetTransform(43).succeeded(), "remaining batched window is cleanable");
+    }
+
+    {
+        FakeSAServer server(false, false, 0x780, false, MINFWM_SA_VERSION, false, 4, true);
+        minfwm::YabaiSABackend sa(server.path(), [](AXUIElementRef, uint32_t, int, int) { return true; });
+        expect(sa.initialize() && !sa.supportsBatch(), "0x780 without CAP_BATCH disables batching");
+        sa.beginFrameBatch();
+        expect(sa.movePreservingTransform(nullptr, 42, -100, -120).succeeded(),
+               "beginFrameBatch falls back to single packet when unsupported");
+        expect(sa.presentOverviewPreservingTransform(nullptr, 43, 400, -100, 0.5f).succeeded(),
+               "overview falls back to single packet when batching is unsupported");
+        sa.endFrameBatch();
+        expect(server.opcodes() == std::vector<uint8_t>{0x14, 0x16},
+               "fallback sends individual transform and overview opcodes");
+        expect(sa.resetTransform(42).succeeded() && sa.resetTransform(43).succeeded(),
+               "fallback cleanup succeeds");
+    }
+
+    {
+        FakeSAServer server(false, false, MINFWM_SA_CAP_ALL, false, MINFWM_SA_VERSION, false, 3, true);
+        minfwm::YabaiSABackend sa(server.path(), [](AXUIElementRef, uint32_t, int, int) { return true; });
+        expect(sa.initialize() && sa.supportsBatch(), "out-of-range batch test enables batching");
+        sa.beginFrameBatch();
+        expect(!sa.move(nullptr, 100, -15000, 16079).succeeded(),
+               "out-of-range coordinate is rejected immediately before batching");
+        expect(!sa.hasTransform(100), "rejected out-of-range window is not marked transformed");
+        expect(sa.move(nullptr, 42, 100, 120).succeeded(), "valid window in same batch succeeds");
+        sa.endFrameBatch();
+        expect(sa.consumeFailedBatchWids().empty(), "valid window does not fail because of earlier rejected window");
+        expect(server.opcodes() == std::vector<uint8_t>{MINFWM_SA_OP_TRANSFORM_BATCH} && sa.hasTransform(42),
+               "batch still flushes valid window");
+        expect(sa.resetTransform(42).succeeded(), "valid window cleanup succeeds");
+    }
+
+    {
+        // Command 1 is TRANSFORM_BATCH (NACKed via failAtCommand=1), commands 2 and 3 are individual
+        // fallback 0x14 transforms (42 succeeds, 43 NACKed via failAtCommand=3).
+        FakeSAServer server(false, false, MINFWM_SA_CAP_ALL, false, MINFWM_SA_VERSION, false, 3, true, 0, 1);
+        minfwm::YabaiSABackend sa(server.path(), [](AXUIElementRef, uint32_t, int, int) { return true; });
+        expect(sa.initialize() && sa.supportsBatch(), "batch fallback test enables batching");
+        sa.beginFrameBatch();
+        expect(sa.movePreservingTransform(nullptr, 42, 100, 120).succeeded(), "queues first window");
+        expect(sa.movePreservingTransform(nullptr, 43, 200, 120).succeeded(), "queues second window");
+        sa.endFrameBatch();
+        expect(server.opcodes() == std::vector<uint8_t>{
+                   MINFWM_SA_OP_TRANSFORM_BATCH,
+                   MINFWM_SA_OP_TRANSFORM,
+                   MINFWM_SA_OP_TRANSFORM},
+               "failed batch falls back to individual transforms for every queued window");
+        expect(sa.consumeFailedBatchWids().empty(), "when all individual fallbacks succeed, no failed WIDs remain");
+    }
+
+    {
+        // When both batch and individual fallbacks NACK (invalidAck=true), every failed WID is reported.
+        FakeSAServer server(true, false, MINFWM_SA_CAP_ALL, false, MINFWM_SA_VERSION, false, 3, true);
+        minfwm::YabaiSABackend sa(server.path(), [](AXUIElementRef, uint32_t, int, int) { return true; });
+        expect(sa.initialize() && sa.supportsBatch(), "failed fallback reporting test enables batching");
+        sa.beginFrameBatch();
+        expect(sa.movePreservingTransform(nullptr, 42, 100, 120).succeeded(), "queues wid 42");
+        expect(sa.movePreservingTransform(nullptr, 43, 200, 120).succeeded(), "queues wid 43");
+        sa.endFrameBatch();
+        expect(sa.consumeFailedBatchWids() == std::vector<uint32_t>{42, 43},
+               "failed fallback WIDs are reported for presentation invalidation");
+        expect(sa.consumeFailedBatchWids().empty(), "consumeFailedBatchWids clears reported WIDs");
     }
 }
 
@@ -508,6 +678,8 @@ int main() {
         testWindowFocusCapability();
         testVerifiedMoveAndFallback();
         testAbsoluteTransforms();
+        testPersistentSocketAndReconnect();
+        testFrameBatch();
     }
     return failures == 0 ? 0 : 1;
 }

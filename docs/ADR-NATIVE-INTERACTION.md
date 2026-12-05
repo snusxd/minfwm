@@ -25,13 +25,13 @@ actual native dimensions and anchors the opposite canvas edges; actual dimension
 are native logical units, never inversely scaled screen presentation dimensions.
 Unchanged native geometry (content/button/scrollbar input) does not move the canvas.
 
-The application owns its native frame. The compositor owns the presentation
-transform. During interaction the daemon may reassert presentation, but never
-writes native position/size, resets the transform, hides the active window, or
-hands it back and forth between coordinate systems. Release reconciles the final
-native sample after the app has processed UP, then ends the transaction without
-adopting visual coordinates a second time. Normal renderer/native handoff resumes
-only after that boundary. Camera/scale changes cannot change the transaction's
+The application owns its native frame. During a 1:1 native interaction, the
+daemon atomically hands off any active presentation transform to the native
+frame at DOWN and does not reassert `SLSSetWindowTransform` while the pointer
+is held, because AppKit/WindowServer resets `SLSSetWindowTransform` on native
+moves/resizes. Release reconciles the final native sample after the app has
+processed UP, then ends the transaction without adopting visual coordinates a
+second time. Normal renderer/native handoff resumes only after that boundary. Camera/scale changes cannot change the transaction's
 coordinate baseline. Pending completions keep their own final pointer; a new native
 gesture on the same window rebases once, and explicit Drag Everywhere retires the
 previous native writer before taking ownership. Failed final reads/presentation

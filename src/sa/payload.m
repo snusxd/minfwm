@@ -31,6 +31,7 @@ static CGError (*p_SLSSetWindowTransform)(int cid, uint32_t wid, CGAffineTransfo
 static CGError (*p_SLSSetWindowLevel)(int cid, uint32_t wid, int level) = NULL;
 static CGError (*p_SLSGetWindowLevel)(int cid, uint32_t wid, int *level) = NULL;
 static CGError (*p_SLSSetWindowSubLevel)(int cid, uint32_t wid, int level) = NULL;
+static CGError (*p_SLSGetWindowSubLevel)(int cid, uint32_t wid, int *level) = NULL;
 static OSStatus (*p_SLSMoveWindowWithGroup)(int cid, uint32_t wid, CGPoint *point) = NULL;
 static CGError (*p_SLSDisableUpdate)(int cid) = NULL;
 static CGError (*p_SLSReenableUpdate)(int cid) = NULL;
@@ -59,6 +60,9 @@ static CGError SLSGetWindowLevel(int cid, uint32_t wid, int *level) {
 }
 static CGError SLSSetWindowSubLevel(int cid, uint32_t wid, int level) {
     return p_SLSSetWindowSubLevel ? p_SLSSetWindowSubLevel(cid, wid, level) : kCGErrorFailure;
+}
+static CGError SLSGetWindowSubLevel(int cid, uint32_t wid, int *level) {
+    return p_SLSGetWindowSubLevel ? p_SLSGetWindowSubLevel(cid, wid, level) : kCGErrorFailure;
 }
 static OSStatus SLSMoveWindowWithGroup(int cid, uint32_t wid, CGPoint *point) {
     return p_SLSMoveWindowWithGroup ? p_SLSMoveWindowWithGroup(cid, wid, point) : kCGErrorFailure;
@@ -94,6 +98,7 @@ static bool resolve_skylight(void)
     p_SLSSetWindowLevel = dlsym(sky, "SLSSetWindowLevel");
     p_SLSGetWindowLevel = dlsym(sky, "SLSGetWindowLevel");
     p_SLSSetWindowSubLevel = dlsym(sky, "SLSSetWindowSubLevel");
+    p_SLSGetWindowSubLevel = dlsym(sky, "SLSGetWindowSubLevel");
     p_SLSMoveWindowWithGroup = dlsym(sky, "SLSMoveWindowWithGroup");
     p_SLSDisableUpdate = dlsym(sky, "SLSDisableUpdate");
     p_SLSReenableUpdate = dlsym(sky, "SLSReenableUpdate");
@@ -245,29 +250,90 @@ static int read_message(int sockfd, char *message)
     return bytes_read;
 }
 
+#define MAX_SA_CLIENTS 8
+
 static void *handle_connection(void *unused)
 {
     (void)unused;
+    struct {
+        int fd;
+        pid_t peer;
+    } clients[MAX_SA_CLIENTS];
+    nfds_t client_count = 0;
+    char message[MINFWM_SA_SOCKET_BUFF_LEN];
+
     for (;;) {
         minfwm_reap_transforms();
-        struct pollfd listener = {daemon_sockfd, POLLIN, 0};
-        if (poll(&listener, 1, 250) <= 0) continue;
 
-        int sockfd = accept(daemon_sockfd, NULL, 0);
-        if (sockfd == -1) continue;
-
-        struct timeval timeout = {0, 250000};
-        setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-        setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-
-        char message[MINFWM_SA_SOCKET_BUFF_LEN];
-        int length = read_message(sockfd, message);
-        if (length > 0 && !minfwm_handle_transform(sockfd, message, length)) {
-            handle_message(sockfd, message, length);
+        struct pollfd pfds[1 + MAX_SA_CLIENTS];
+        pfds[0].fd = daemon_sockfd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        for (nfds_t i = 0; i < client_count; ++i) {
+            pfds[1 + i].fd = clients[i].fd;
+            pfds[1 + i].events = POLLIN;
+            pfds[1 + i].revents = 0;
         }
 
-        shutdown(sockfd, SHUT_RDWR);
-        close(sockfd);
+        int ready = poll(pfds, 1 + client_count, 250);
+        if (ready <= 0) continue;
+
+        for (nfds_t i = 0; i < client_count; ) {
+            short revents = pfds[1 + i].revents;
+            if ((revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) {
+                ++i;
+                continue;
+            }
+
+            bool keep_open = false;
+            if ((revents & POLLIN) != 0 && (revents & (POLLERR | POLLNVAL)) == 0) {
+                int length = read_message(clients[i].fd, message);
+                if (length > 0) {
+                    if (!minfwm_handle_transform_with_peer(clients[i].fd, clients[i].peer, message, length)) {
+                        handle_message(clients[i].fd, message, length);
+                    }
+                    keep_open = true;
+                }
+            }
+
+            if (keep_open) {
+                ++i;
+                continue;
+            }
+
+            shutdown(clients[i].fd, SHUT_RDWR);
+            close(clients[i].fd);
+            if (i + 1 < client_count) {
+                clients[i] = clients[client_count - 1];
+                pfds[1 + i] = pfds[client_count];
+            }
+            --client_count;
+        }
+
+        if ((pfds[0].revents & POLLIN) != 0) {
+            int sockfd = accept(daemon_sockfd, NULL, 0);
+            if (sockfd == -1) continue;
+
+            if (client_count >= MAX_SA_CLIENTS) {
+                close(sockfd);
+                continue;
+            }
+
+            struct timeval timeout = {0, 250000};
+            setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+            setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+            pid_t peer = 0;
+            socklen_t peer_size = sizeof(peer);
+            if (getsockopt(sockfd, SOL_LOCAL, LOCAL_PEERPID, &peer, &peer_size) != 0 || peer <= 0) {
+                close(sockfd);
+                continue;
+            }
+
+            clients[client_count].fd = sockfd;
+            clients[client_count].peer = peer;
+            ++client_count;
+        }
     }
     return NULL;
 }

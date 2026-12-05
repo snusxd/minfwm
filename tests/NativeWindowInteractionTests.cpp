@@ -51,5 +51,23 @@ int main() {
     expect(!overflow->observe({210, 100, 740, 833}, {std::numeric_limits<float>::max(), 0}, true) &&
            overflow->kind() == NativeWindowInteraction::Kind::stationary,
            "overflowed pointer displacement cannot mutate gesture classification");
+
+    // A move gesture whose dimensions adjust slightly must stay Kind::move and preserve pointer delta.
+    auto moveThenResize = NativeWindowInteraction::begin(native, canvas, visual, {1672, 556}, 1);
+    result = moveThenResize->observe({250, 130, 740, 833}, {1722, 586}, true);
+    expect(result && result->x == canvas.x + 50 && result->y == canvas.y + 30 &&
+           moveThenResize->kind() == NativeWindowInteraction::Kind::move,
+           "initial move establishes move kind and pointer delta");
+    result = moveThenResize->observe({250, 130, 745, 840}, {1752, 606}, true);
+    expect(result && result->x == canvas.x + 80 && result->y == canvas.y + 50 &&
+           result->w == 745 && result->h == 840 &&
+           moveThenResize->kind() == NativeWindowInteraction::Kind::move,
+           "subsequent size change during move preserves move delta instead of snapping back");
+
+    // Left/top resize clamped at physical edge with unchanged size keeps canvas origin.
+    auto clampedLeft = NativeWindowInteraction::begin({0, 100, 740, 833}, canvas, visual, {visual.x + 1, visual.y + 100}, 1);
+    result = clampedLeft->observe({0, 100, 740, 833}, {visual.x - 40, visual.y + 100}, true);
+    expect(result && result->x == canvas.x && result->w == 740,
+           "clamped left resize with unchanged native width keeps canvas origin");
     return failures ? 1 : 0;
 }

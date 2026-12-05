@@ -73,6 +73,8 @@ public:
     bool pinned = false;
     std::optional<bool> pinnedAlwaysOnTop;
     double pinLayerRetryTime = 0;
+    bool isFullScreen = false;
+    bool onActiveSpace = true;
 
 private:
     CFRef<AXUIElementRef> m_windowRef;
@@ -97,7 +99,9 @@ public:
     void removeWindow(AXUIElementRef windowRef);
     void removeWindowsForPid(pid_t pid);
     std::vector<std::shared_ptr<ClientWindow>> removeMissingWindows(const std::unordered_set<uint32_t>& liveIds);
-    std::vector<std::shared_ptr<ClientWindow>> removeUnlistedWindows(pid_t pid, const std::vector<AXUIElementRef>& liveWindows);
+    std::vector<std::shared_ptr<ClientWindow>> removeUnlistedWindows(
+        pid_t pid, const std::vector<AXUIElementRef>& liveWindows,
+        const std::unordered_set<uint32_t>* liveSessionIds = nullptr);
 
     [[nodiscard]] std::shared_ptr<ClientWindow> findWindowByWID(std::uint32_t wid) const;
     [[nodiscard]] std::shared_ptr<ClientWindow> findWindowByAXRef(AXUIElementRef windowRef) const;

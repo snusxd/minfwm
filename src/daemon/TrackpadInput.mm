@@ -2,10 +2,12 @@
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <dispatch/dispatch.h>
 
 #include <dlfcn.h>
 #include <cmath>
 #include <iostream>
+#include <mutex>
 #include <utility>
 
 namespace minfwm {
@@ -57,50 +59,105 @@ constexpr int32_t kTouching = 4;
 } // namespace
 
 struct TrackpadInput::Impl {
+    struct SharedState {
+        std::mutex mutex;
+        bool running = false;
+        Handler handler;
+        bool active = false;
+        size_t fingerCount = 0;
+        bool pinching = false;
+        MTPoint previousCentroid{};
+        float previousRadius = 0.0f;
+        float pinchStartRadius = 0.0f;
+        bool flushScheduled = false;
+        bool hasPendingActive = false;
+        bool pendingDeactivate = false;
+        core::Point pendingPan{};
+        float pendingZoom = 0.0f;
+        double pendingTimestamp = 0.0;
+    };
+
     void* library = nullptr;
     CFArrayRef devices = nullptr;
     MTDeviceRef device = nullptr;
     RegisterCallback registerCallback = nullptr;
     UnregisterCallback unregisterCallback = nullptr;
     StopDevice stopDevice = nullptr;
-    Handler handler;
     bool registered = false;
-    bool active = false;
-    size_t fingerCount = 0;
-    bool pinching = false;
-    MTPoint previousCentroid{};
-    float previousRadius = 0.0f;
-    float pinchStartRadius = 0.0f;
+    std::shared_ptr<SharedState> state = std::make_shared<SharedState>();
 
-    static void onContacts(MTDeviceRef, MTTouch* touches, size_t count, double, size_t, void* context) {
+    static void scheduleFlushLocked(const std::shared_ptr<SharedState>& shared) {
+        if (shared->flushScheduled || (!shared->hasPendingActive && !shared->pendingDeactivate)) return;
+        shared->flushScheduled = true;
+        std::weak_ptr<SharedState> weakState = shared;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            auto lockedState = weakState.lock();
+            if (!lockedState) return;
+            Handler handlerCopy;
+            bool hasActive = false;
+            bool deactivate = false;
+            core::Point pan{};
+            float zoom = 0.0f;
+            double timestamp = 0.0;
+            {
+                std::lock_guard<std::mutex> lock(lockedState->mutex);
+                lockedState->flushScheduled = false;
+                if (!lockedState->running || !lockedState->handler) return;
+                handlerCopy = lockedState->handler;
+                hasActive = lockedState->hasPendingActive;
+                deactivate = lockedState->pendingDeactivate;
+                pan = lockedState->pendingPan;
+                zoom = lockedState->pendingZoom;
+                timestamp = lockedState->pendingTimestamp;
+                lockedState->hasPendingActive = false;
+                lockedState->pendingDeactivate = false;
+                lockedState->pendingPan = {};
+                lockedState->pendingZoom = 0.0f;
+            }
+            if (hasActive) handlerCopy(true, pan, zoom, timestamp);
+            if (deactivate) handlerCopy(false, {}, 0.0f, timestamp);
+        });
+    }
+
+    static void onContacts(MTDeviceRef, MTTouch* touches, size_t count, double frameTimestamp, size_t, void* context) {
         auto* self = static_cast<Impl*>(context);
-        if (!self || !self->handler) return;
+        if (!self || !self->state) return;
+        std::lock_guard<std::mutex> lock(self->state->mutex);
+        auto& s = *self->state;
+        if (!s.running || !s.handler) return;
 
         MTPoint centroid{};
         size_t activeCount = 0;
+        double latestTimestamp = frameTimestamp;
         for (size_t index = 0; index < count; ++index) {
             const MTTouch& touch = touches[index];
             if (touch.state != kTouchMake && touch.state != kTouching) continue;
             centroid.x += touch.normalized.position.x;
             centroid.y += touch.normalized.position.y;
+            if (touch.timestamp > 0.0 && std::isfinite(touch.timestamp)) {
+                latestTimestamp = touch.timestamp;
+            }
             ++activeCount;
         }
 
         if (activeCount != 3 && activeCount != 4) {
-            if (self->active) {
-                self->active = false;
-                self->fingerCount = 0;
-                self->pinching = false;
-                self->handler(false, {}, 0.0f);
+            if (s.active) {
+                s.active = false;
+                s.fingerCount = 0;
+                s.pinching = false;
+                s.pendingDeactivate = true;
+                s.pendingTimestamp = latestTimestamp;
+                scheduleFlushLocked(self->state);
             }
             return;
         }
 
-        if (self->active && self->fingerCount != activeCount) {
-            self->active = false;
-            self->fingerCount = 0;
-            self->pinching = false;
-            self->handler(false, {}, 0.0f);
+        if (s.active && s.fingerCount != activeCount) {
+            s.active = false;
+            s.fingerCount = 0;
+            s.pinching = false;
+            s.pendingDeactivate = true;
+            s.pendingTimestamp = latestTimestamp;
         }
 
         centroid.x /= static_cast<float>(activeCount);
@@ -114,28 +171,36 @@ struct TrackpadInput::Impl {
             squaredRadius += dx * dx + dy * dy;
         }
         const float radius = std::sqrt(squaredRadius / static_cast<float>(activeCount));
-        if (!self->active) {
-            self->active = true;
-            self->fingerCount = activeCount;
-            self->pinching = false;
-            self->previousCentroid = centroid;
-            self->previousRadius = radius;
-            self->pinchStartRadius = radius;
-            self->handler(true, {}, 0.0f);
+        if (!s.active) {
+            s.active = true;
+            s.fingerCount = activeCount;
+            s.pinching = false;
+            s.previousCentroid = centroid;
+            s.previousRadius = radius;
+            s.pinchStartRadius = radius;
+            s.hasPendingActive = true;
+            s.pendingTimestamp = latestTimestamp;
+            scheduleFlushLocked(self->state);
             return;
         }
 
-        const MTPoint previous = self->previousCentroid;
-        self->previousCentroid = centroid;
-        const float previousRadius = self->previousRadius;
-        self->previousRadius = radius;
-        if (self->fingerCount == 3) {
+        const MTPoint previous = s.previousCentroid;
+        s.previousCentroid = centroid;
+        const float previousRadius = s.previousRadius;
+        s.previousRadius = radius;
+        if (s.fingerCount == 3) {
             const CGRect displayBounds = CGDisplayBounds(CGMainDisplayID());
             const core::Point delta{
                 (centroid.x - previous.x) * static_cast<float>(displayBounds.size.width),
                 (previous.y - centroid.y) * static_cast<float>(displayBounds.size.height),
             };
-            if (delta.x != 0.0f || delta.y != 0.0f) self->handler(true, delta, 0.0f);
+            if (delta.x != 0.0f || delta.y != 0.0f) {
+                s.hasPendingActive = true;
+                s.pendingPan.x += delta.x;
+                s.pendingPan.y += delta.y;
+                s.pendingTimestamp = latestTimestamp;
+                scheduleFlushLocked(self->state);
+            }
             return;
         }
 
@@ -143,20 +208,23 @@ struct TrackpadInput::Impl {
         constexpr float kZoomNoiseFloor = 0.001f;
         constexpr float kZoomSensitivity = 0.015f;
         bool pinchJustStarted = false;
-        if (!self->pinching && self->pinchStartRadius > 0.0f && radius > 0.0f &&
-            std::abs(radius / self->pinchStartRadius - 1.0f) >= kPinchActivationThreshold) {
-            self->pinching = true;
+        if (!s.pinching && s.pinchStartRadius > 0.0f && radius > 0.0f &&
+            std::abs(radius / s.pinchStartRadius - 1.0f) >= kPinchActivationThreshold) {
+            s.pinching = true;
             pinchJustStarted = true;
         }
 
-        if (self->pinching) {
+        if (s.pinching) {
             float zoomDelta = 0.0f;
             if (previousRadius > 0.0f && radius > 0.0f) {
-                const float logScale = pinchJustStarted ? std::log(radius / self->pinchStartRadius) :
+                const float logScale = pinchJustStarted ? std::log(radius / s.pinchStartRadius) :
                     std::log(radius / previousRadius);
                 if (std::abs(logScale) >= kZoomNoiseFloor) zoomDelta = logScale / kZoomSensitivity;
             }
-            self->handler(true, {}, zoomDelta);
+            s.hasPendingActive = true;
+            s.pendingZoom += zoomDelta;
+            s.pendingTimestamp = latestTimestamp;
+            scheduleFlushLocked(self->state);
         }
     }
 };
@@ -169,7 +237,11 @@ TrackpadInput::~TrackpadInput() {
 
 bool TrackpadInput::start(Handler handler) {
     if (!m_impl || m_impl->device) return m_impl && m_impl->device;
-    m_impl->handler = std::move(handler);
+    {
+        std::lock_guard<std::mutex> lock(m_impl->state->mutex);
+        m_impl->state->handler = std::move(handler);
+        m_impl->state->running = true;
+    }
     m_impl->library = dlopen(
         "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport", RTLD_NOW | RTLD_LOCAL);
     if (!m_impl->library) {
@@ -232,6 +304,18 @@ bool TrackpadInput::start(Handler handler) {
 
 void TrackpadInput::stop() {
     if (!m_impl) return;
+    if (m_impl->state) {
+        std::lock_guard<std::mutex> lock(m_impl->state->mutex);
+        m_impl->state->running = false;
+        m_impl->state->handler = {};
+        m_impl->state->active = false;
+        m_impl->state->fingerCount = 0;
+        m_impl->state->pinching = false;
+        m_impl->state->hasPendingActive = false;
+        m_impl->state->pendingDeactivate = false;
+        m_impl->state->pendingPan = {};
+        m_impl->state->pendingZoom = 0.0f;
+    }
     if (m_impl->device && m_impl->stopDevice) (void)m_impl->stopDevice(m_impl->device);
     if (m_impl->device && m_impl->registered && m_impl->unregisterCallback) {
         m_impl->unregisterCallback(m_impl->device, Impl::onContacts);
@@ -246,10 +330,6 @@ void TrackpadInput::stop() {
         dlclose(m_impl->library);
         m_impl->library = nullptr;
     }
-    m_impl->handler = {};
-    m_impl->active = false;
-    m_impl->fingerCount = 0;
-    m_impl->pinching = false;
 }
 
 } // namespace minfwm

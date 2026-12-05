@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-#define MINFWM_SA_VERSION "1.0.0"
+#define MINFWM_SA_VERSION "1.1.0"
 #define MINFWM_SA_BUNDLE_ID "com.minfwm.sa"
 #define MINFWM_SA_BUNDLE_PATH "/Library/ScriptingAdditions/minfwm.osax"
 #define MINFWM_SA_LOADER_REL_PATH "Contents/MacOS/loader"
@@ -17,7 +17,8 @@
 #define MINFWM_SA_CAP_OVERVIEW       0x0200u
 #define MINFWM_SA_CAP_NATIVE_HANDOFF 0x0400u
 #define MINFWM_SA_CAP_PINNED_LEVELS  0x0800u
-#define MINFWM_SA_CAP_ALL            0x0FA0u
+#define MINFWM_SA_CAP_BATCH          0x1000u
+#define MINFWM_SA_CAP_ALL            0x1FA0u
 
 // Wire opcodes (2-byte LE length prefix + 1-byte opcode + LE payload).
 #define MINFWM_SA_OP_HANDSHAKE        0x01
@@ -30,6 +31,7 @@
 #define MINFWM_SA_OP_OVERVIEW         0x16
 #define MINFWM_SA_OP_NATIVE_HANDOFF   0x17
 #define MINFWM_SA_OP_PINNED_LEVEL     0x18
+#define MINFWM_SA_OP_TRANSFORM_BATCH  0x19
 
 #ifdef __cplusplus
 extern "C" {

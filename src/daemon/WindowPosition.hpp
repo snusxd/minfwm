@@ -26,12 +26,16 @@ std::optional<std::unordered_set<uint32_t>> readOnscreenWindowIds();
 std::optional<std::vector<OnscreenWindowSnapshotEntry>> readOnscreenWindowSnapshot();
 std::optional<std::unordered_set<uint32_t>> readSessionWindowIds();
 std::optional<std::vector<uint32_t>> readFrontToBackWindowOrder();
+bool isWindowFullScreen(AXUIElementRef element);
+std::unordered_set<uint64_t> readActiveSpaceIds();
+bool isWindowOnActiveSpace(uint32_t wid, const std::unordered_set<uint64_t>& activeSpaces);
 
 struct NativeWindowPresentation {
     CGRect frame;
     CGAffineTransform transform;
 };
 std::optional<NativeWindowPresentation> readNativeWindowPresentation(uint32_t wid);
+bool isNativeIdentityPresentation(const NativeWindowPresentation& presentation);
 bool nativePresentationMatches(const NativeWindowPresentation& presentation, core::Rect physical, float scale);
 bool needsNativePresentationRecovery(const NativeWindowPresentation& presentation);
 

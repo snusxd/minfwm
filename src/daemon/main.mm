@@ -76,12 +76,19 @@ int runDaemon() {
         }
 
         minfwm::DisplayFrameClock frameClock;
-        const bool displayLinked = frameClock.start([&wm](int64_t displayId) {
-            if (!g_stopRequested) wm.updateWindows(displayId);
-        }, [&wm, &observer] {
+        wm.setFrameWakeCallback([&frameClock] {
+            if (!g_stopRequested) frameClock.wake();
+        });
+        const bool displayLinked = frameClock.start([&wm, &frameClock](int64_t displayId) {
+            if (g_stopRequested) return;
+            wm.updateWindows(displayId);
+            if (!wm.needsFrame()) frameClock.setPaused(true);
+        }, [&wm, &observer, &frameClock] {
             if (g_stopRequested) return;
             wm.refreshDisplays();
             observer.screenConfigurationChanged();
+            wm.requestFrame();
+            frameClock.wake();
         });
         if (!displayLinked) std::cerr << "minfwm service: display link unavailable; using 60 Hz fallback" << std::endl;
 
@@ -96,6 +103,7 @@ int runDaemon() {
             if (g_stopRequested && !shutdownComplete) {
                 [timer invalidate];
                 std::cout << "minfwm service: stopping input, observers and frame updates" << std::endl;
+                wm.setFrameWakeCallback({});
                 clockPtr->stop();
                 // Stop producers before restoring window geometry.
                 serverPtr->stop();

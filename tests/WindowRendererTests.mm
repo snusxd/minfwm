@@ -732,7 +732,36 @@ void testRestoreFallsBackToNativeMoveWhenAXFailsWithoutResizeNeed() {
            "fallback restores original physical position and layer");
 }
 
+void testInvalidatePresentationReappliesTransformAfterSpaceSwitch() {
+    RecordingBackend ax, sa;
+    sa.transforms = true;
+    sa.layerCode = BackendCode::ok;
+    ClientWindow window(nullptr, 92);
+    initializeWindow(window);
+    window.virtualRect = {1400, -250, 640, 480};
+    WindowRenderer renderer(ax, sa, [](AXUIElementRef, uint32_t, int, int) { return true; });
+
+    expect(renderer.render(window, {1400, -250, 640, 480}, 1).succeeded(),
+           "initial render places window at virtualRect");
+    sa.calls.clear();
+    expect(renderer.render(window, {1400, -250, 640, 480}, 1.1).succeeded() && sa.calls.empty(),
+           "steady-state render hits position cache");
+
+    // Simulate returning from a native Fullscreen Space: WindowServer may have cleared
+    // the transform while the window's virtualRect remained preserved.
+    sa.transformed = false;
+    renderer.invalidatePresentation(window);
+    expect(!window.nativePresentationChecked && !window.layerAttempted &&
+           window.positionNeedsVerification && window.virtualRect.x == 1400 && window.virtualRect.y == -250,
+           "invalidatePresentation clears render caches while preserving virtualRect");
+    expect(renderer.render(window, {1400, -250, 640, 480}, 2).succeeded() &&
+           std::find(sa.calls.begin(), sa.calls.end(), "move") != sa.calls.end() &&
+           sa.x == 1400 && sa.y == -250 && sa.transformed,
+           "render after space switch reapplies transform at preserved virtualRect");
+}
+
 int main() {
+    testInvalidatePresentationReappliesTransformAfterSpaceSwitch();
     testReassertLayerTogglesNormalThenPopup();
     testRestoreFallsBackToNativeMoveWhenAXFailsWithoutResizeNeed();
     testNativeInteractionHasOnlyPresentationOwnership();

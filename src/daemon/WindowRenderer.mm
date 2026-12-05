@@ -162,7 +162,8 @@ BackendResult WindowRenderer::move(ClientWindow& window, int x, int y) {
         }
         if (native.succeeded()) return native;
     }
-    const BackendResult result = m_yabai.move(window.ref(), window.wid(), x, y);
+    const bool preserveTransform = m_yabai.usesTransforms() && !window.preferNativePosition;
+    const BackendResult result = m_yabai.move(window.ref(), window.wid(), x, y, preserveTransform);
     if (result.succeeded()) return result;
     if (m_yabai.usesTransforms() && !window.preferNativePosition) return result;
     (void)resetTransform(window);
@@ -204,6 +205,18 @@ void WindowRenderer::reassertLayer(ClientWindow& window) {
     (void)setLayer(window, kCGNormalWindowLevelKey);
     window.isLayerSet = setLayer(window, kCGPopUpMenuWindowLevelKey).succeeded();
     window.layerAttempted = true;
+}
+
+void WindowRenderer::invalidatePresentation(ClientWindow& window) {
+    invalidatePosition(window);
+    window.lastRenderedScale = 1;
+    window.nativePresentationChecked = false;
+    window.layerAttempted = false;
+    window.positionNeedsVerification = true;
+    window.positionFallbackAttempted = false;
+    window.positionRetryTime = 0;
+    window.hideRetryTime = 0;
+    window.rejectedPosition.reset();
 }
 
 BackendResult WindowRenderer::presentNativeInteraction(ClientWindow& window, core::Rect physical, float scale,

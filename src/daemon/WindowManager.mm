@@ -6,6 +6,7 @@
 #include "YabaiSA.hpp"
 #include "../core/Visibility.hpp"
 #include "../core/WindowOwnership.hpp"
+#include "../core/WindowSpacePolicy.hpp"
 #include "../core/OverviewPreviewPolicy.hpp"
 #include "../core/OverviewZOrder.hpp"
 #include "../core/WindowDrag.hpp"
@@ -44,9 +45,26 @@ bool readAXSize(AXUIElementRef element, CGSize& size) {
            AXValueGetValue(static_cast<AXValueRef>(value.get()), kAXValueTypeCGSize, &size);
 }
 
+bool traceWindowObserveEnabled() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("MINFWM_TRACE_WINDOW_OBSERVE");
+        return value && *value && std::string_view(value) != "0";
+    }();
+    return enabled;
+}
+
+bool traceWindowInputEnabled() {
+    static const bool enabled = std::getenv("MINFWM_TRACE_WINDOW_INPUT") != nullptr;
+    return enabled;
+}
+
+bool traceOverviewEnabled() {
+    static const bool enabled = std::getenv("MINFWM_TRACE_OVERVIEW") != nullptr;
+    return enabled;
+}
+
 void traceWindowObservation(ClientWindow& window, const core::DisplayState& state, bool transformed, double now) {
-    const auto* observe = std::getenv("MINFWM_TRACE_WINDOW_OBSERVE");
-    if (!windowTraceEnabled() || !observe || !*observe || std::string_view(observe) == "0" || now < window.traceObservationTime) return;
+    if (!windowTraceEnabled() || !traceWindowObserveEnabled() || now < window.traceObservationTime) return;
     window.traceObservationTime = now + 0.05;
     WindowTraceScope traceScope(window.traceGestureId);
     const auto native = readNativeWindowPresentation(window.wid());
@@ -93,14 +111,18 @@ bool isIgnoredDisplayName(NSString* name, const std::vector<std::string>& ignore
 bool WindowManager::initialize(bool allowAdministratorLoad) {
     if (m_initialized) return true;
     traceWindow("session.start", 0, [&](auto& out) {
-        out << " observe=" << (std::getenv("MINFWM_TRACE_WINDOW_OBSERVE") ? std::getenv("MINFWM_TRACE_WINDOW_OBSERVE") : "0")
+        out << " observe=" << (traceWindowObserveEnabled() ? "1" : "0")
             << " rect_order=x,y,w,h transform_order=a,b,c,d,tx,ty backend_codes=0:ok,1:unavailable,2:unsupported,3:failed";
     });
 
     std::cout << "WindowManager: Initializing public AX backend" << std::endl;
     ConfigManager::instance().load();
-    const auto ignoredDisplays = ConfigManager::instance().snapshot().ignoredDisplays;
+    m_activeSpaces = readActiveSpaceIds();
+    const auto& ignoredDisplays = ConfigManager::instance().current().ignoredDisplays;
     m_displays.clear();
+    m_ignoredDisplayIds.clear();
+    m_connectedDisplayIds.clear();
+    m_ignoredDisplayBounds.clear();
     const bool yabaiAvailable = m_yabaiBackend.initialize(allowAdministratorLoad);
     if (!yabaiAvailable || !m_yabaiBackend.usesTransforms() || !m_yabaiBackend.supportsPinnedLevels()) {
         std::cerr << "WindowManager: required minfwm Scripting Addition transform and pinned-level capabilities are unavailable"
@@ -112,12 +134,8 @@ bool WindowManager::initialize(bool allowAdministratorLoad) {
         NSDictionary* description = [screen deviceDescription];
         NSNumber* displayID = [description objectForKey:@"NSScreenNumber"];
         if (!displayID) continue;
-        if (isIgnoredDisplayName(screen.localizedName, ignoredDisplays)) {
-            std::cout << "WindowManager: Ignoring display " << displayID.longLongValue << " ("
-                      << screen.localizedName.UTF8String << ")" << std::endl;
-            continue;
-        }
-
+        const int64_t id = [displayID longLongValue];
+        m_connectedDisplayIds.insert(id);
         const float topOrigin = axTopOriginForScreen(screen);
         const NSRect frame = [screen frame];
         const core::Rect bounds{
@@ -126,7 +144,13 @@ bool WindowManager::initialize(bool allowAdministratorLoad) {
             static_cast<float>(frame.size.width),
             static_cast<float>(frame.size.height),
         };
-        const int64_t id = [displayID longLongValue];
+        if (isIgnoredDisplayName(screen.localizedName, ignoredDisplays)) {
+            m_ignoredDisplayIds.insert(id);
+            m_ignoredDisplayBounds.push_back(bounds);
+            std::cout << "WindowManager: Ignoring display " << id << " ("
+                      << screen.localizedName.UTF8String << ")" << std::endl;
+            continue;
+        }
         const NSRect usable = [screen visibleFrame];
         const core::Rect usableBounds{static_cast<float>(usable.origin.x),
             topOrigin + static_cast<float>(NSMaxY(frame) - NSMaxY(usable)),
@@ -148,6 +172,7 @@ bool WindowManager::initialize(bool allowAdministratorLoad) {
     std::cout << "WindowManager: absolute transforms enabled" << std::endl;
     std::cout << "WindowManager: pinned always-on-top enabled" << std::endl;
     m_initialized = true;
+    requestFrame();
     return true;
 }
 
@@ -158,20 +183,29 @@ void WindowManager::refreshDisplays() {
     // originals will resume through the ordinary rendering path below.
     m_overviewPreviews.reset();
 
+    const auto& ignoredDisplays = ConfigManager::instance().current().ignoredDisplays;
+    m_ignoredDisplayIds.clear();
+    m_connectedDisplayIds.clear();
+    m_ignoredDisplayBounds.clear();
+
     std::size_t added = 0;
     std::size_t updated = 0;
     for (NSScreen* screen in NSScreen.screens) {
         NSDictionary* description = [screen deviceDescription];
         NSNumber* displayID = description[@"NSScreenNumber"];
         if (!displayID) continue;
-        const bool ignored = isIgnoredDisplayName(
-            screen.localizedName, ConfigManager::instance().snapshot().ignoredDisplays);
+        const bool ignored = isIgnoredDisplayName(screen.localizedName, ignoredDisplays);
 
         const int64_t id = displayID.longLongValue;
+        m_connectedDisplayIds.insert(id);
         const float topOrigin = axTopOriginForScreen(screen);
         const NSRect frame = screen.frame;
         const core::Rect bounds{static_cast<float>(frame.origin.x), topOrigin,
                                 static_cast<float>(frame.size.width), static_cast<float>(frame.size.height)};
+        if (ignored) {
+            m_ignoredDisplayIds.insert(id);
+            m_ignoredDisplayBounds.push_back(bounds);
+        }
         const NSRect usable = screen.visibleFrame;
         const core::Rect usableBounds{
             static_cast<float>(usable.origin.x),
@@ -196,6 +230,38 @@ void WindowManager::refreshDisplays() {
                   << ", updated=" << updated << ")" << std::endl;
         updateWindows();
     }
+    requestFrame();
+}
+
+void WindowManager::activeSpaceChanged() {
+    if (!m_initialized) return;
+    cancelOverviewSelection("space-changed");
+    m_activeSpaces = readActiveSpaceIds();
+    m_windowRefreshTime = 0;
+    for (auto& display : m_displays) {
+        for (const auto& window : display->windowPool().windows()) {
+            if (!window || !window->ref()) continue;
+            window->isFullScreen = isWindowFullScreen(window->ref());
+            window->onActiveSpace = !window->wid() || isWindowOnActiveSpace(window->wid(), m_activeSpaces);
+            if (!window->virtualCoordinatesInitialized || window->pinned) continue;
+            m_renderer.invalidatePresentation(*window);
+        }
+    }
+    updateWindows();
+    requestFrame();
+}
+
+void WindowManager::refreshWindowSpaceState() {
+    if (!m_initialized) return;
+    m_activeSpaces = readActiveSpaceIds();
+    for (auto& display : m_displays) {
+        for (const auto& window : display->windowPool().windows()) {
+            if (!window || !window->ref()) continue;
+            window->isFullScreen = isWindowFullScreen(window->ref());
+            window->onActiveSpace = !window->wid() || isWindowOnActiveSpace(window->wid(), m_activeSpaces);
+        }
+    }
+    requestFrame();
 }
 
 Display& WindowManager::mainDisplay() {
@@ -362,13 +428,11 @@ Display& WindowManager::displayForPoint(core::Point point) {
 }
 
 bool WindowManager::isIgnoredDisplayAtPoint(core::Point point) const {
-    for (NSScreen* screen in NSScreen.screens) {
-        const NSRect frame = screen.frame;
-        const float topOrigin = axTopOriginForScreen(screen);
-        if (point.x < NSMinX(frame) || point.x >= NSMaxX(frame) ||
-            point.y < topOrigin || point.y >= topOrigin + NSHeight(frame)) continue;
-        return isIgnoredDisplayName(screen.localizedName,
-                                    ConfigManager::instance().snapshot().ignoredDisplays);
+    for (const auto& bounds : m_ignoredDisplayBounds) {
+        if (point.x >= bounds.x && point.x < bounds.right() &&
+            point.y >= bounds.y && point.y < bounds.bottom()) {
+            return true;
+        }
     }
     return false;
 }
@@ -466,6 +530,9 @@ void WindowManager::shutdown() {
             if (!window || !window->ref() || !window->originalPhysicalRect) continue;
             if (m_hiddenApplications.contains(window->pid()) || window->applicationSuspended) {
                 (void)m_renderer.suspend(*window, CACurrentMediaTime());
+                if (window->isLayerSet || window->pinnedLevelSet) {
+                    (void)m_renderer.restoreLayer(*window);
+                }
                 continue;
             }
             if (!m_renderer.restore(*window, CACurrentMediaTime()).succeeded()) {
@@ -515,9 +582,7 @@ NSScreen* WindowManager::screenForDisplay(int64_t displayId) const {
 }
 
 bool WindowManager::isIgnoredDisplay(int64_t displayId) const {
-    NSScreen* screen = screenForDisplay(displayId);
-    return screen && isIgnoredDisplayName(screen.localizedName,
-        ConfigManager::instance().snapshot().ignoredDisplays);
+    return m_ignoredDisplayIds.contains(displayId);
 }
 
 float WindowManager::axTopOriginForScreen(NSScreen* screen) const {
@@ -558,12 +623,16 @@ bool WindowManager::toggleFocusedWindowPin() {
         window->pinned = false;
         window->pinnedAlwaysOnTop.reset();
         window->layerAttempted = false;
+        if (window->isLayerSet || window->pinnedLevelSet) {
+            (void)m_renderer.restoreLayer(*window);
+        }
         window->lastRenderedX = std::numeric_limits<float>::quiet_NaN();
         window->lastRenderedY = std::numeric_limits<float>::quiet_NaN();
         if (AXUIElementPerformAction(window->ref(), kAXRaiseAction) != kAXErrorSuccess) {
             std::cerr << "WindowManager: could not raise unpinned window WID=" << window->wid() << std::endl;
         }
         std::cout << "WindowManager: unpinned window WID=" << window->wid() << std::endl;
+        requestFrame();
         return true;
     }
 
@@ -586,6 +655,7 @@ bool WindowManager::toggleFocusedWindowPin() {
         std::cerr << "WindowManager: could not raise pinned window WID=" << window->wid() << std::endl;
     }
     std::cout << "WindowManager: pinned window WID=" << window->wid() << std::endl;
+    requestFrame();
     return true;
 }
 
@@ -593,13 +663,16 @@ bool WindowManager::panCamera(Display& display, core::Point delta) {
     if (m_nativePointerHeld) return false;
     if (delta.x != 0 || delta.y != 0) m_temporaryFullscreenRequested = false;
     if ((delta.x != 0 || delta.y != 0) && m_temporaryFullscreen && !restoreTemporaryFullscreen()) return false;
-    return display.state().panCamera(delta);
+    const bool moved = display.state().panCamera(delta);
+    if (moved) requestFrame();
+    return moved;
 }
 
 bool WindowManager::toggleTemporaryFullscreen() {
     // The event tap only queues intent; AX calls run in the frame loop.
     m_temporaryFullscreenRequested = true;
     m_focusRefreshTime = 0;
+    requestFrame();
     return true;
 }
 
@@ -660,7 +733,7 @@ bool WindowManager::restoreTemporaryFullscreen() {
 
 void WindowManager::finishCameraPan(Display& display, bool snap) {
     auto& state = display.state();
-    const ConfigSnapshot config = ConfigManager::instance().snapshot();
+    const ConfigSnapshot& config = ConfigManager::instance().current();
     if (!snap || state.overviewActive() || !config.snapEnabled) {
         state.cancelCameraPan();
         return;
@@ -673,9 +746,10 @@ void WindowManager::finishCameraPan(Display& display, bool snap) {
     }
     if (state.finishCameraPan(windows, config.snapThreshold / state.scale(),
                               config.snapHorizontalTuning, config.snapVerticalTuning) &&
-        std::getenv("MINFWM_TRACE_WINDOW_INPUT")) {
+        traceWindowInputEnabled()) {
         std::cout << "CAMERA_SNAP display=" << display.id() << " animated" << std::endl;
     }
+    requestFrame();
 }
 
 void WindowManager::removeWindow(AXUIElementRef element) {
@@ -684,6 +758,7 @@ void WindowManager::removeWindow(AXUIElementRef element) {
         (void)m_yabaiBackend.resetTransform(window->wid());
     }
     for (auto& display : m_displays) display->windowPool().removeWindow(element);
+    requestFrame();
 }
 
 void WindowManager::removeWindowsForPid(pid_t pid) {
@@ -695,10 +770,14 @@ void WindowManager::removeWindowsForPid(pid_t pid) {
         }
     }
     for (auto& display : m_displays) display->windowPool().removeWindowsForPid(pid);
+    requestFrame();
 }
 
 void WindowManager::adoptWindow(Display& display, const std::shared_ptr<ClientWindow>& window) {
     if (!window || window->virtualCoordinatesInitialized) return;
+    window->isFullScreen = isWindowFullScreen(window->ref());
+    if (window->isFullScreen) return;
+    window->onActiveSpace = !window->wid() || isWindowOnActiveSpace(window->wid(), m_activeSpaces);
     if (!window->captureInitialGeometry()) return;
     // Newly created windows have native sizes even while the camera is zoomed.
     const auto origin = display.state().physicalToVirtual(core::Point{window->virtualRect.x, window->virtualRect.y});
@@ -720,13 +799,33 @@ void WindowManager::adoptWindow(Display& display, const std::shared_ptr<ClientWi
 
 void WindowManager::setApplicationState(pid_t pid, std::string name, bool hidden) {
     m_applicationNames[pid] = std::move(name);
-    if (hidden) m_hiddenApplications.insert(pid);
-    else m_hiddenApplications.erase(pid);
+    if (hidden) {
+        m_hiddenApplications.insert(pid);
+    } else {
+        m_hiddenApplications.erase(pid);
+        m_activeSpaces = readActiveSpaceIds();
+        for (auto& display : m_displays) {
+            for (const auto& window : display->windowPool().windows()) {
+                if (!window || window->pid() != pid || !window->ref()) continue;
+                window->isFullScreen = isWindowFullScreen(window->ref());
+                window->onActiveSpace = !window->wid() || isWindowOnActiveSpace(window->wid(), m_activeSpaces);
+                m_renderer.invalidatePresentation(*window);
+            }
+        }
+    }
+    requestFrame();
 }
 
-void WindowManager::reconcileApplicationWindows(pid_t pid, const std::vector<AXUIElementRef>& liveWindows) {
+void WindowManager::reconcileApplicationWindows(pid_t pid, const std::vector<AXUIElementRef>& liveWindows,
+                                              const std::unordered_set<uint32_t>* liveSessionIds) {
+    std::optional<std::unordered_set<uint32_t>> fetchedIds;
+    if (!liveSessionIds) {
+        fetchedIds = readSessionWindowIds();
+        if (!fetchedIds) return; // A failed query is never evidence of destruction.
+        liveSessionIds = &*fetchedIds;
+    }
     for (auto& display : m_displays) {
-        for (const auto& window : display->windowPool().removeUnlistedWindows(pid, liveWindows)) {
+        for (const auto& window : display->windowPool().removeUnlistedWindows(pid, liveWindows, liveSessionIds)) {
             (void)m_yabaiBackend.resetTransform(window->wid());
             std::erase(m_nativeCandidates, window);
             m_nativeInteractions.erase(window.get());
@@ -735,12 +834,13 @@ void WindowManager::reconcileApplicationWindows(pid_t pid, const std::vector<AXU
             std::cout << "WindowManager: removed closed AX window WID=" << window->wid() << std::endl;
         }
     }
+    requestFrame();
 }
 
 bool WindowManager::isWhitelisted(const ClientWindow& window) const {
     const auto name = m_applicationNames.find(window.pid());
     if (name == m_applicationNames.end()) return false;
-    for (const std::string& allowed : ConfigManager::instance().snapshot().whitelist) {
+    for (const std::string& allowed : ConfigManager::instance().current().whitelist) {
         if (allowed == name->second) return true;
     }
     return false;
@@ -748,6 +848,7 @@ bool WindowManager::isWhitelisted(const ClientWindow& window) const {
 
 void WindowManager::refreshWindowSnapshot(double now) {
     m_windowRefreshTime = now + 0.25;
+    m_activeSpaces = readActiveSpaceIds();
     if (auto visible = readOnscreenWindowSnapshot()) {
         std::unordered_set<uint32_t> ids;
         ids.reserve(visible->size());
@@ -755,11 +856,14 @@ void WindowManager::refreshWindowSnapshot(double now) {
         m_onscreenWindows = std::move(ids);
         m_windowHitTestSnapshot = std::move(*visible);
     }
-    if (auto order = readFrontToBackWindowOrder()) m_sessionWindowOrder = std::move(*order);
-    const auto liveIds = readSessionWindowIds();
-    if (!liveIds) return; // A failed query is never evidence of destruction.
+    const auto order = readFrontToBackWindowOrder();
+    if (!order) return; // A failed query is never evidence of destruction.
+    m_sessionWindowOrder = *order;
+    std::unordered_set<uint32_t> liveIds;
+    liveIds.reserve(m_sessionWindowOrder.size());
+    for (const uint32_t wid : m_sessionWindowOrder) liveIds.insert(wid);
     for (auto& display : m_displays) {
-        for (const auto& window : display->windowPool().removeMissingWindows(*liveIds)) {
+        for (const auto& window : display->windowPool().removeMissingWindows(liveIds)) {
             (void)m_yabaiBackend.resetTransform(window->wid());
             std::erase(m_nativeCandidates, window);
             m_nativeInteractions.erase(window.get());
@@ -791,20 +895,129 @@ bool WindowManager::updateNativeInteraction(const std::shared_ptr<ClientWindow>&
             found->second.visual, found->second.pointer, found->second.scale);
     }
     if (!found->second.geometry) return true;
-    const auto model = found->second.geometry->observe(native, found->second.currentPointer, found->second.dragged);
-    if (!model) return true;
-    traceWindow("native.reconcile", window->wid(), [&](auto& out) {
-        out << " kind=" << static_cast<int>(found->second.geometry->kind()) << " pointer=" << found->second.currentPointer.x << ',' << found->second.currentPointer.y;
-        traceRect(out, "native", native); traceRect(out, "before", window->virtualRect); traceRect(out, "after", *model);
-        const auto matrix = presentation->transform;
-        out << " transform=" << matrix.a << ',' << matrix.b << ',' << matrix.c << ',' << matrix.d << ',' << matrix.tx << ',' << matrix.ty;
-    });
-    window->virtualRect = *model;
-    const auto physical = display->state().virtualToPhysical(*model);
+    const auto adoptNativeFrame = [&]() -> bool {
+        const auto adopted = display->state().physicalToVirtual(native);
+        if (!std::isfinite(adopted.x) || !std::isfinite(adopted.y) ||
+            !std::isfinite(adopted.w) || !std::isfinite(adopted.h) ||
+            adopted.w <= 0 || adopted.h <= 0 ||
+            !std::isfinite(adopted.right()) || !std::isfinite(adopted.bottom())) {
+            return false;
+        }
+        window->virtualRect = adopted;
+        return true;
+    };
+    const bool appKitTookOwnership = !found->second.nativeOwned &&
+        !found->second.interceptedDrag &&
+        display->state().scale() == 1 && m_yabaiBackend.hasTransform(window->wid()) &&
+        isNativeIdentityPresentation(*presentation) &&
+        (found->second.dragged || !nativePresentationMatches(*presentation, found->second.visual, found->second.scale));
+    if (appKitTookOwnership) {
+        const auto observed = found->second.geometry->observe(native, found->second.currentPointer, found->second.dragged);
+        const bool movedAboveUsable = observed &&
+            found->second.geometry->kind() == core::NativeWindowInteraction::Kind::move &&
+            !core::canUseNativePosition(display->state().virtualToPhysical(*observed), display->usableBounds());
+        if (movedAboveUsable) {
+            found->second.interceptedDrag = true;
+            window->virtualRect = *observed;
+        } else {
+            found->second.nativeMoved = found->second.geometry->kind() == core::NativeWindowInteraction::Kind::move;
+            (void)m_yabaiBackend.resetTransform(window->wid());
+            found->second.nativeOwned = true;
+            if (!adoptNativeFrame()) return true;
+            traceWindow("native.handoff-appkit", window->wid(), [&](auto& out) {
+                traceRect(out, "native", native);
+                traceRect(out, "model", window->virtualRect);
+            });
+        }
+    } else if (found->second.nativeOwned) {
+        const auto observed = found->second.geometry->observe(native, found->second.currentPointer, found->second.dragged);
+        if (found->second.geometry->kind() == core::NativeWindowInteraction::Kind::move) {
+            found->second.nativeMoved = true;
+        }
+        if (observed && found->second.geometry->kind() == core::NativeWindowInteraction::Kind::move &&
+            !core::canUseNativePosition(display->state().virtualToPhysical(*observed), display->usableBounds())) {
+            found->second.nativeOwned = false;
+            found->second.interceptedDrag = true;
+            window->virtualRect = *observed;
+        } else {
+            if (!adoptNativeFrame()) return true;
+        }
+    } else {
+        if (found->second.interceptedDrag) found->second.geometry->latchMove();
+        const auto model = found->second.geometry->observe(native, found->second.currentPointer, found->second.dragged);
+        if (!model) return true;
+        traceWindow("native.reconcile", window->wid(), [&](auto& out) {
+            out << " kind=" << static_cast<int>(found->second.geometry->kind()) << " pointer=" << found->second.currentPointer.x << ',' << found->second.currentPointer.y;
+            traceRect(out, "native", native); traceRect(out, "before", window->virtualRect); traceRect(out, "after", *model);
+            const auto matrix = presentation->transform;
+            out << " transform=" << matrix.a << ',' << matrix.b << ',' << matrix.c << ',' << matrix.d << ',' << matrix.tx << ',' << matrix.ty;
+        });
+        window->virtualRect = *model;
+        if (!core::canUseNativePosition(display->state().virtualToPhysical(*model), display->usableBounds()) &&
+            found->second.dragged &&
+            found->second.geometry->kind() == core::NativeWindowInteraction::Kind::move) {
+            found->second.interceptedDrag = true;
+        }
+    }
+    if (found->second.nativeOwned && display->state().scale() == 1) {
+        // Single-owner rule: once AppKit resets the transform and takes ownership,
+        // never re-apply SLSSetWindowTransform during the gesture or on commit.
+        found->second.observationValid = true;
+        return true;
+    }
+    const auto physical = display->state().virtualToPhysical(window->virtualRect);
+    if (!found->second.completeAt.has_value() && display->state().scale() == 1 && !found->second.interceptedDrag) {
+        const bool originMatches = std::abs(physical.x - found->second.visual.x) <= 0.5f &&
+            std::abs(physical.y - found->second.visual.y) <= 0.5f;
+        const bool needsOriginUpdate = !originMatches &&
+            found->second.geometry->kind() == core::NativeWindowInteraction::Kind::resize &&
+            m_yabaiBackend.hasTransform(window->wid());
+        if (!needsOriginUpdate) {
+            found->second.observationValid = true;
+            return true;
+        }
+    }
     const bool matches = nativePresentationMatches(*presentation, physical, display->state().scale());
     found->second.observationValid = m_renderer.presentNativeInteraction(
         *window, physical, display->state().scale(), matches, now).succeeded();
     return true;
+}
+
+void WindowManager::requestFrame() {
+    m_frameDirtyCount = std::max(m_frameDirtyCount, std::max(2, static_cast<int>(m_displays.size()) + 1));
+    if (m_frameWakeCallback) m_frameWakeCallback();
+}
+
+bool WindowManager::isAnimating() const {
+    if (!m_cameraAnimatingDisplays.empty() || !m_zoomAnimatingDisplays.empty() || overviewReturning()) {
+        return true;
+    }
+    for (const auto& display : m_displays) {
+        for (const auto& window : display->windowPool().windows()) {
+            if (window && (window->positionAnimation.has_value() || window->frameAnimation.has_value())) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool WindowManager::needsFrame() const {
+    if (m_frameDirtyCount > 0 || m_isPanning || m_draggedWindow != nullptr ||
+        m_nativePointerHeld || m_nativeCommitPending ||
+        m_zoomRequest.has_value() || m_overviewExit.has_value() ||
+        m_overviewSelection.has_value() || m_temporaryFullscreenRequested ||
+        isAnimating()) {
+        return true;
+    }
+    for (const auto& display : m_displays) {
+        if (display->state().overviewActive()) return true;
+        for (const auto& window : display->windowPool().windows()) {
+            if (!window || !window->virtualCoordinatesInitialized || window->applicationSuspended) continue;
+            if (window->positionNeedsVerification) return true;
+        }
+    }
+    return false;
 }
 
 void WindowManager::updateWindows(int64_t displayId) {
@@ -813,7 +1026,11 @@ void WindowManager::updateWindows(int64_t displayId) {
     if (m_nativeCommitPending) commitNativeInteraction();
     const auto* zoomDisplay = m_zoomRequest ? displayById(m_zoomRequest->displayId) : nullptr;
     const bool enteringOverview = zoomDisplay && !zoomDisplay->state().overviewActive();
-    if (now >= m_windowRefreshTime || enteringOverview) refreshWindowSnapshot(now);
+    const bool deferExpensiveQueries =
+        m_isPanning || isAnimating() || (overviewActive() && !enteringOverview);
+    if (enteringOverview || (!deferExpensiveQueries && now >= m_windowRefreshTime)) {
+        refreshWindowSnapshot(now);
+    }
     if (enteringOverview) {
         // Freeze the initial stacking order: parking removes originals from the
         // on-screen list, but must not reorder their cached thumbnails.
@@ -822,7 +1039,7 @@ void WindowManager::updateWindows(int64_t displayId) {
     if (m_zoomRequest) {
         if (auto* display = displayById(m_zoomRequest->displayId)) {
             display->state().requestZoom(m_zoomRequest->delta, m_zoomRequest->anchor);
-            if (std::getenv("MINFWM_TRACE_WINDOW_INPUT")) {
+            if (traceWindowInputEnabled()) {
                 std::cout << "ZOOM display=" << display->id() << " delta=" << m_zoomRequest->delta
                           << " active=" << display->state().overviewActive() << std::endl;
             }
@@ -833,7 +1050,7 @@ void WindowManager::updateWindows(int64_t displayId) {
     // Focus queries cross into another process; they must not run on every
     // presentation frame (especially on high-refresh-rate displays).
     bool focusChanged = false;
-    if (now >= m_focusRefreshTime || enteringOverview) {
+    if (enteringOverview || (!deferExpensiveQueries && now >= m_focusRefreshTime)) {
         m_focusRefreshTime = now + 0.25;
         CFRef<AXUIElementRef> previousFocus = m_focusedWindow
             ? CFRef<AXUIElementRef>::retain(m_focusedWindow.get())
@@ -878,7 +1095,7 @@ void WindowManager::updateWindows(int64_t displayId) {
         m_temporaryFullscreenRequested = false;
         (void)applyTemporaryFullscreen();
     }
-    const ConfigSnapshot config = ConfigManager::instance().snapshot();
+    const ConfigSnapshot& config = ConfigManager::instance().current();
     // A selection is one presentation attempt, never a focus retry loop. The
     // request holds weak ownership so closed windows cannot survive in a queue.
     auto selectionWindow = m_overviewSelection ? m_overviewSelection->window.lock() : nullptr;
@@ -897,7 +1114,7 @@ void WindowManager::updateWindows(int64_t displayId) {
     bool selectionPresented = false;
     float selectionScale = 0;
     const core::VisibilityPolicy visibility(config.overscanBufferPx);
-    const bool traceOverview = std::getenv("MINFWM_TRACE_OVERVIEW") != nullptr;
+    const bool traceOverview = traceOverviewEnabled();
     std::size_t liveOverviewUpdates = 0;
     std::size_t previewFrames = 0;
     bool renderedOverview = false;
@@ -939,12 +1156,28 @@ void WindowManager::updateWindows(int64_t displayId) {
             continue;
         }
         double& previousFrame = m_zoomFrameTimes[display->id()];
-        display->state().advanceZoom(previousFrame ? now - previousFrame : 0,
-                                     config.animationSpeed, config.animationsEnabled);
+        const double dt = previousFrame ? std::clamp(now - previousFrame, 0.0, 0.1) : 0.0;
+        const core::Point cameraBefore = display->state().camera().position();
+        const float scaleBefore = display->state().scale();
+        display->state().advanceZoom(dt, config.animationSpeed, config.animationsEnabled);
         previousFrame = now;
+        if (dt > 0.0) {
+            const core::Point cameraAfter = display->state().camera().position();
+            if (cameraAfter.x != cameraBefore.x || cameraAfter.y != cameraBefore.y) {
+                m_cameraAnimatingDisplays.insert(display->id());
+            } else {
+                m_cameraAnimatingDisplays.erase(display->id());
+            }
+            const float scaleAfter = display->state().scale();
+            if (std::abs(scaleAfter - scaleBefore) > 0.0001f || display->state().returning()) {
+                m_zoomAnimatingDisplays.insert(display->id());
+            } else {
+                m_zoomAnimatingDisplays.erase(display->id());
+            }
+        }
         const core::DisplayState& state = display->state();
         const bool previewMode = m_overviewPreviews.beginDisplay(display->id(), state.geometry().bounds,
-            state.scale(), config.overviewPreviews && screenForDisplay(display->id()),
+            state.scale(), config.overviewPreviews && m_connectedDisplayIds.contains(display->id()),
             config.rewindOnFocus, now, m_overviewWindowOrders[display->id()]);
         if (processSelection && display.get() == selectionDisplay && !previewMode) {
             cancelOverviewSelection("previews-unavailable");
@@ -961,9 +1194,13 @@ void WindowManager::updateWindows(int64_t displayId) {
         poolWids.reserve(poolWindows.size());
         for (const auto& candidate : poolWindows) poolWids.push_back(candidate ? candidate->wid() : 0);
         bool raiseRemainingLayers = false;
+        m_yabaiBackend.beginFrameBatch();
         for (const std::size_t windowIndex : core::backToFrontIndices(poolWids, activeOrder)) {
             const auto& window = poolWindows[windowIndex];
             if (!window || !window->ref()) continue;
+            const auto spaceAction = core::classifyWindowSpace(
+                window->isFullScreen, !window->wid() || window->onActiveSpace);
+            if (!core::shouldRenderOnSpace(spaceAction)) continue;
             if (updateNativeInteraction(window, now)) continue;
             if (window->pinned) {
                 if ((focusChanged || !window->pinnedAlwaysOnTop ||
@@ -982,7 +1219,7 @@ void WindowManager::updateWindows(int64_t displayId) {
             }
             if (m_hiddenApplications.contains(window->pid())) {
                 if (window == pendingBookmarkFocus) {
-                    if (std::getenv("MINFWM_TRACE_WINDOW_INPUT")) {
+                    if (traceWindowInputEnabled()) {
                         std::cout << "BOOKMARK focus-skip index=" << m_pendingBookmarkFocusIndex
                                   << " wid=" << window->wid() << " reason=application-hidden" << std::endl;
                     }
@@ -1143,6 +1380,16 @@ void WindowManager::updateWindows(int64_t displayId) {
                 (void)m_renderer.render(*window, physical, now);
             }
         }
+        m_yabaiBackend.endFrameBatch();
+        const auto failedBatchWids = m_yabaiBackend.consumeFailedBatchWids();
+        if (!failedBatchWids.empty()) {
+            for (const uint32_t failedWid : failedBatchWids) {
+                if (auto failedWindow = display->windowPool().findWindowByWID(failedWid)) {
+                    m_renderer.invalidatePresentation(*failedWindow);
+                }
+            }
+            requestFrame();
+        }
         m_overviewPreviews.finishDisplay(display->id());
     }
     if (processSelection && m_overviewSelection) {
@@ -1195,7 +1442,7 @@ void WindowManager::updateWindows(int64_t displayId) {
         const bool yabaiRequestSent = m_yabaiBackend.focusWindow(presentedBookmarkFocus->wid()).succeeded();
         const bool accessibilityRequestAccepted =
             focusBookmarkWindow(application.get(), presentedBookmarkFocus->ref());
-        if (std::getenv("MINFWM_TRACE_WINDOW_INPUT")) {
+        if (traceWindowInputEnabled()) {
             std::cout << "BOOKMARK focus index=" << index << " wid=" << presentedBookmarkFocus->wid()
                       << " yabai-sent=" << yabaiRequestSent
                       << " ax-accepted=" << accessibilityRequestAccepted << std::endl;
@@ -1233,6 +1480,8 @@ void WindowManager::updateWindows(int64_t displayId) {
     } else if (!renderedOverview) {
         m_overviewTrace = {};
     }
+    if (m_frameDirtyCount > 0) --m_frameDirtyCount;
+    if (!needsFrame()) m_zoomFrameTimes.clear();
 }
 
 void WindowManager::centerWindow(std::shared_ptr<ClientWindow> window) {
@@ -1310,6 +1559,7 @@ void WindowManager::centerCameraOnWindow(AXUIElementRef element) {
         if (!display->windowPool().findWindowByAXRef(element)) continue;
         display->state().animateCameraTo(core::cameraTargetToCenterRect(
             window->virtualRect, display->state().geometry().bounds, display->usableBounds()));
+        requestFrame();
         return;
     }
 }
@@ -1318,7 +1568,7 @@ void WindowManager::centerCameraToFocusedWindow() {
     if (m_focusedWindow && isWindowOnIgnoredDisplay(m_focusedWindow.get())) return;
     auto focused = m_focusedWindow ? findWindow(m_focusedWindow.get()) : nullptr;
     if (!focused) focused = m_lastFocusedWindow.lock();
-    if (!focused) return;
+    if (!focused) { requestFrame(); return; }
 
     if (m_temporaryFullscreen && m_temporaryFullscreen->window == focused) return;
     if (m_nativePointerHeld || m_nativeCommitPending || m_isPanning ||
@@ -1338,6 +1588,7 @@ void WindowManager::centerCameraToFocusedWindow() {
                                             bounds.y + bounds.h / 2.0f});
                 display->state().animateCameraTo(target);
             }
+            requestFrame();
             return;
         }
 
@@ -1355,6 +1606,7 @@ void WindowManager::centerFocusedWindowToCamera() {
     Display& display = displayForWindow(window->ref());
     centerWindow(window);
     updateWindows(display.id());
+    requestFrame();
 }
 
 void WindowManager::saveBookmark(Display& display, int index) {
@@ -1401,7 +1653,7 @@ void WindowManager::loadBookmark(Display& display, int index) {
         std::cout << "BOOKMARK load index=" << index << " display=" << display.id()
                   << " focused-wid=" << (focused ? focused->wid() : 0) << std::endl;
     }
-    if (!focused) return;
+    if (!focused) { requestFrame(); return; }
 
     const bool managed = findWindow(focused->ref()) == focused;
     const bool applicationHidden = m_hiddenApplications.contains(focused->pid());
@@ -1416,11 +1668,12 @@ void WindowManager::loadBookmark(Display& display, int index) {
     }
     m_pendingBookmarkFocus = focused;
     m_pendingBookmarkFocusIndex = index;
-    if (std::getenv("MINFWM_TRACE_WINDOW_INPUT")) {
+    if (traceWindowInputEnabled()) {
         std::cout << "BOOKMARK focus-pending index=" << index << " wid=" << focused->wid()
                   << " window-hidden=" << focused->isHidden << " ax-hidden=" << focused->isAXHidden
                   << " application-suspended=" << focused->applicationSuspended << std::endl;
     }
+    requestFrame();
 }
 
 bool WindowManager::moveWindowToDisplay(const std::shared_ptr<ClientWindow>& window, Display& target,
@@ -1488,11 +1741,24 @@ void WindowManager::syncPhysicalToVirtual(AXUIElementRef element) {
         traceWindow("ax.skip", window->wid(), [](auto& out) { out << " reason=managed-owner"; });
         return;
     }
-    if (m_nativePointerHeld || m_nativeCommitPending) {
+    if (m_nativePointerHeld || m_nativeCommitPending || (window && m_nativeInteractions.contains(window.get()))) {
         traceWindow("ax.defer", window ? window->wid() : 0, [](auto& out) { out << " reason=native-owner"; });
         return;
     }
     if (isWindowOnIgnoredDisplay(element) && !window) return;
+    if (element) {
+        const bool fullScreen = isWindowFullScreen(element);
+        const bool onActive = !window || !window->wid() || isWindowOnActiveSpace(window->wid(), m_activeSpaces);
+        if (window) {
+            window->isFullScreen = fullScreen;
+            window->onActiveSpace = onActive;
+        }
+        const auto spaceAction = core::classifyWindowSpace(fullScreen, onActive);
+        if (!core::shouldSyncPhysicalToVirtual(spaceAction)) {
+            traceWindow("ax.skip", window ? window->wid() : 0, [](auto& out) { out << " reason=space-or-fullscreen"; });
+            return;
+        }
+    }
     if (!window || window->isHidden || window->needsGeometryRestore || window->positionNeedsVerification ||
         window->rejectedPosition || m_isPanning || window->positionAnimation || window->frameAnimation) {
         traceWindow("ax.skip", window ? window->wid() : 0, [&](auto& out) {
@@ -1522,8 +1788,18 @@ void WindowManager::syncPhysicalToVirtual(AXUIElementRef element) {
             physical.w = static_cast<float>(size.width);
             physical.h = static_cast<float>(size.height);
         }
-        (void)m_renderer.acceptApplicationGeometry(*window, physical, display->state(),
-                                                   m_yabaiBackend.hasTransform(window->wid()));
+        bool transformed = m_yabaiBackend.hasTransform(window->wid());
+        if (transformed) {
+            if (const auto native = m_readNativePresentation ? m_readNativePresentation(window->wid()) : std::nullopt;
+                native && isNativeIdentityPresentation(*native)) {
+                (void)m_yabaiBackend.resetTransform(window->wid());
+                transformed = false;
+                physical.x = static_cast<float>(native->frame.origin.x);
+                physical.y = static_cast<float>(native->frame.origin.y);
+            }
+        }
+        (void)m_renderer.acceptApplicationGeometry(*window, physical, display->state(), transformed);
+        requestFrame();
         return;
     }
 }
@@ -1540,6 +1816,7 @@ bool WindowManager::requestOverviewZoom(core::Point pointer, float delta) {
     if (m_zoomRequest && m_zoomRequest->displayId == id) delta += m_zoomRequest->delta;
     m_zoomRequest = ZoomRequest{id, pointer, std::clamp(delta, -1000.0f, 1000.0f)};
     flushNativeInteractionForPan();
+    requestFrame();
     return true;
 }
 
@@ -1562,6 +1839,7 @@ bool WindowManager::overviewReturning() const {
 void WindowManager::exitOverview(core::Point pointer, bool selectWindow) {
     cancelOverviewSelection("overview-exit");
     if (overviewActive() && !overviewReturning()) m_overviewExit = OverviewExit{pointer, selectWindow};
+    requestFrame();
 }
 
 bool WindowManager::selectOverviewPreview(core::Point pointer) {
@@ -1577,6 +1855,7 @@ bool WindowManager::selectOverviewPreview(core::Point pointer) {
     // A just-finished native drag commits before this selection is rendered.
     // Consume the selecting click, including its drag/up tail. Rendering and
     // cross-process focus operations run only in updateWindows, never the tap.
+    requestFrame();
     return true;
 }
 
@@ -1655,68 +1934,199 @@ void WindowManager::applyOverviewExit() {
     }
 }
 
+bool WindowManager::isPointInManagedWindowHalo(core::Point pointer) const {
+    if (!std::isfinite(pointer.x) || !std::isfinite(pointer.y)) return false;
+    const core::Rect probe{pointer.x, pointer.y, .01f, .01f};
+    for (const auto& display : m_displays) {
+        const float margin = 12 * display->state().scale();
+        for (const auto& window : display->windowPool().windows()) {
+            if (!window || !window->virtualCoordinatesInitialized || window->pinned ||
+                window->isHidden || window->isAXHidden || window->applicationSuspended) continue;
+            if (display->state().virtualToPhysical(window->virtualRect).expanded(margin).intersects(probe)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void WindowManager::beginNativeInteraction(core::Point pointer, uint32_t eventWindow) {
     // Completed transactions on other windows keep their own final pointer.
     // A new DOWN cannot make an old completion follow the new gesture.
     if (m_nativePointerHeld) endNativeInteraction();
     m_nativeWindow.reset();
     m_nativePointer = pointer;
+
+    Display* matchedDisplay = nullptr;
+    std::shared_ptr<ClientWindow> matchedWindow;
+    const core::Rect probe{pointer.x, pointer.y, .01f, .01f};
+    auto findFrontmostAtPointer = [&](Display& display, uint32_t stopAtWid) -> std::shared_ptr<ClientWindow> {
+        const auto& poolWindows = display.windowPool().windows();
+        std::vector<uint32_t> poolWids;
+        poolWids.reserve(poolWindows.size());
+        for (const auto& candidate : poolWindows) poolWids.push_back(candidate ? candidate->wid() : 0);
+        const auto order = core::backToFrontIndices(poolWids, m_sessionWindowOrder);
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {
+            const auto& candidate = poolWindows[*it];
+            if (!candidate) continue;
+            if (stopAtWid != 0 && candidate->wid() == stopAtWid) break;
+            if (!candidate->virtualCoordinatesInitialized || candidate->pinned ||
+                candidate->isHidden || candidate->isAXHidden || candidate->applicationSuspended) continue;
+            const auto visual = display.state().virtualToPhysical(candidate->virtualRect);
+            if (visual.expanded(12 * display.state().scale()).intersects(probe)) return candidate;
+        }
+        return nullptr;
+    };
+    if (eventWindow != 0) {
+        for (const auto& display : m_displays) {
+            if (const auto candidate = display->windowPool().findWindowByWID(eventWindow)) {
+                if (candidate->virtualCoordinatesInitialized) {
+                    matchedDisplay = display.get();
+                    if (!m_sessionWindowOrder.empty()) {
+                        if (const auto frontmost = findFrontmostAtPointer(*display, eventWindow)) {
+                            matchedWindow = frontmost;
+                        } else {
+                            matchedWindow = candidate;
+                        }
+                    } else {
+                        matchedWindow = candidate;
+                    }
+                }
+                break;
+            }
+        }
+    } else {
+        for (const auto& display : m_displays) {
+            if (const auto frontmost = findFrontmostAtPointer(*display, 0)) {
+                matchedDisplay = display.get();
+                matchedWindow = frontmost;
+                break;
+            }
+        }
+    }
+    if (!matchedDisplay || !matchedWindow) return;
     m_nativePointerHeld = true;
     m_nativeCommitPending = true;
     m_nativeCommitTime = 0;
-    const std::vector<OnscreenWindowSnapshotEntry> eventTarget = eventWindow
-        ? std::vector<OnscreenWindowSnapshotEntry>{{eventWindow, {}}} : std::vector<OnscreenWindowSnapshotEntry>{};
-    const auto& targets = eventWindow ? eventTarget : m_windowHitTestSnapshot;
-    for (const auto& entry : targets) {
-        for (const auto& display : m_displays) {
-            const auto window = display->windowPool().findWindowByWID(entry.wid);
-            if (!window || !window->virtualCoordinatesInitialized) continue;
-            auto visual = display->state().virtualToPhysical(window->virtualRect);
-            if (!eventWindow && !visual.expanded(12 * display->state().scale()).intersects({pointer.x, pointer.y, .01f, .01f})) continue;
-            window->traceGestureId = windowTraceGesture;
-            traceWindow("native.begin", window->wid(), [&](auto& out) {
-                out << " app_pid=" << window->pid() << " pointer=" << pointer.x << ',' << pointer.y << " scale=" << display->state().scale();
-                traceRect(out, "model", window->virtualRect); traceRect(out, "visual", visual);
-            });
-            if (!window->pinned && !window->isHidden && !window->isAXHidden && !window->applicationSuspended) {
-                // Query only the selected WID's native frame/transform. No AX
-                // call, window-list scan or chrome discovery runs in the tap.
-                const auto native = m_readNativePresentation ? m_readNativePresentation(window->wid()) : std::nullopt;
-                std::optional<core::NativeWindowInteraction> geometry;
-                const auto previous = m_nativeInteractions.find(window.get());
-                if (native && previous != m_nativeInteractions.end() && previous->second.geometry) {
-                    const core::Rect actual{static_cast<float>(native->frame.origin.x), static_cast<float>(native->frame.origin.y),
-                        static_cast<float>(native->frame.size.width), static_cast<float>(native->frame.size.height)};
-                    if (const auto final = previous->second.geometry->observe(actual, previous->second.currentPointer, previous->second.dragged)) {
-                        window->virtualRect = *final;
-                        visual = display->state().virtualToPhysical(*final);
-                    }
+
+    auto visual = matchedDisplay->state().virtualToPhysical(matchedWindow->virtualRect);
+    matchedWindow->traceGestureId = windowTraceGesture;
+    traceWindow("native.begin", matchedWindow->wid(), [&](auto& out) {
+        out << " app_pid=" << matchedWindow->pid() << " pointer=" << pointer.x << ',' << pointer.y
+            << " scale=" << matchedDisplay->state().scale();
+        traceRect(out, "model", matchedWindow->virtualRect); traceRect(out, "visual", visual);
+    });
+    if (!matchedWindow->pinned && !matchedWindow->isHidden &&
+        !matchedWindow->isAXHidden && !matchedWindow->applicationSuspended) {
+        // Query only the selected WID's native frame/transform. No AX
+        // call, window-list scan or chrome discovery runs in the tap.
+        auto native = m_readNativePresentation ? m_readNativePresentation(matchedWindow->wid()) : std::nullopt;
+        std::optional<core::NativeWindowInteraction> geometry;
+        const auto previous = m_nativeInteractions.find(matchedWindow.get());
+        if (native && previous != m_nativeInteractions.end()) {
+            const core::Rect actual{static_cast<float>(native->frame.origin.x), static_cast<float>(native->frame.origin.y),
+                static_cast<float>(native->frame.size.width), static_cast<float>(native->frame.size.height)};
+            if (previous->second.nativeOwned) {
+                const auto adopted = matchedDisplay->state().physicalToVirtual(actual);
+                if (std::isfinite(adopted.x) && std::isfinite(adopted.y) &&
+                    std::isfinite(adopted.w) && std::isfinite(adopted.h) && adopted.w > 0 && adopted.h > 0) {
+                    matchedWindow->virtualRect = adopted;
+                    visual = matchedDisplay->state().virtualToPhysical(adopted);
                 }
-                if (native) geometry = core::NativeWindowInteraction::begin(
-                    {static_cast<float>(native->frame.origin.x), static_cast<float>(native->frame.origin.y),
-                     static_cast<float>(native->frame.size.width), static_cast<float>(native->frame.size.height)},
-                    window->virtualRect, visual, pointer, display->state().scale());
-                display->state().freezePresentation();
-                m_zoomRequest.reset();
-                window->positionAnimation.reset(); window->frameAnimation.reset();
-                m_nativeInteractions.insert_or_assign(window.get(), NativeInteraction{geometry, display->id(),
-                    window->virtualRect, visual, pointer, display->state().scale(), pointer, display->camera().position()});
-                m_nativeWindow = window;
-                if (std::find(m_nativeCandidates.begin(), m_nativeCandidates.end(), window) == m_nativeCandidates.end()) m_nativeCandidates.push_back(window);
+            } else if (previous->second.geometry) {
+                if (const auto final = previous->second.geometry->observe(actual, previous->second.currentPointer, previous->second.dragged)) {
+                    matchedWindow->virtualRect = *final;
+                    visual = matchedDisplay->state().virtualToPhysical(*final);
+                }
             }
-            return;
         }
-        if (eventWindow || CGRectContainsPoint(entry.frame, CGPointMake(pointer.x, pointer.y))) return;
+        if (matchedDisplay->state().scale() == 1 && m_yabaiBackend.usesTransforms() &&
+            m_yabaiBackend.hasTransform(matchedWindow->wid()) &&
+            core::canUseNativePosition(visual, matchedDisplay->usableBounds())) {
+            const int targetX = static_cast<int>(std::lround(visual.x));
+            const int targetY = static_cast<int>(std::lround(visual.y));
+            (void)m_yabaiBackend.moveNative(matchedWindow->ref(), matchedWindow->wid(), targetX, targetY);
+            matchedWindow->lastRenderedX = std::numeric_limits<float>::quiet_NaN();
+            matchedWindow->lastRenderedY = std::numeric_limits<float>::quiet_NaN();
+            matchedWindow->lastRenderedScale = 1;
+            matchedWindow->overviewPresented = false;
+            matchedWindow->lastProgrammaticMoveTime = CACurrentMediaTime();
+            native = m_readNativePresentation ? m_readNativePresentation(matchedWindow->wid()) : std::nullopt;
+        }
+        if (native) geometry = core::NativeWindowInteraction::begin(
+            {static_cast<float>(native->frame.origin.x), static_cast<float>(native->frame.origin.y),
+             static_cast<float>(native->frame.size.width), static_cast<float>(native->frame.size.height)},
+            matchedWindow->virtualRect, visual, pointer, matchedDisplay->state().scale());
+        matchedDisplay->state().freezePresentation();
+        m_zoomRequest.reset();
+        matchedWindow->positionAnimation.reset(); matchedWindow->frameAnimation.reset();
+        m_nativeInteractions.insert_or_assign(matchedWindow.get(), NativeInteraction{geometry, matchedDisplay->id(),
+            matchedWindow->virtualRect, visual, pointer, matchedDisplay->state().scale(), pointer, matchedDisplay->camera().position()});
+        m_nativeWindow = matchedWindow;
+        if (std::find(m_nativeCandidates.begin(), m_nativeCandidates.end(), matchedWindow) == m_nativeCandidates.end()) {
+            m_nativeCandidates.push_back(matchedWindow);
+        }
     }
 }
 
-void WindowManager::noteNativeDrag(core::Point pointer) {
-    if (!m_nativePointerHeld || !std::isfinite(pointer.x) || !std::isfinite(pointer.y)) return;
+bool WindowManager::noteNativeDrag(core::Point pointer) {
+    if (!m_nativePointerHeld || !std::isfinite(pointer.x) || !std::isfinite(pointer.y)) return false;
     m_nativePointer = pointer;
+    bool suppress = false;
     if (const auto window = m_nativeWindow.lock()) {
         const auto found = m_nativeInteractions.find(window.get());
-        if (found != m_nativeInteractions.end()) { found->second.currentPointer = pointer; found->second.dragged = true; }
+        if (found != m_nativeInteractions.end()) {
+            found->second.currentPointer = pointer;
+            found->second.dragged = true;
+            if (!found->second.interceptedDrag) {
+                if (Display* display = displayById(found->second.displayId);
+                    display && m_readNativePresentation) {
+                    const auto currentPhysical = display->state().virtualToPhysical(window->virtualRect);
+                    const bool canUseNative = core::canUseNativePosition(currentPhysical, display->usableBounds());
+                    if (!canUseNative) {
+                        if (const auto presentation = m_readNativePresentation(window->wid())) {
+                            const core::Rect native{
+                                static_cast<float>(presentation->frame.origin.x),
+                                static_cast<float>(presentation->frame.origin.y),
+                                static_cast<float>(presentation->frame.size.width),
+                                static_cast<float>(presentation->frame.size.height)};
+                            if (!found->second.geometry) {
+                                found->second.geometry = core::NativeWindowInteraction::begin(
+                                    native, found->second.canvas, found->second.visual,
+                                    found->second.pointer, found->second.scale);
+                            }
+                            if (found->second.geometry) {
+                                const auto model = found->second.geometry->observe(native, pointer, true);
+                                const bool appKitResetTransform = m_yabaiBackend.hasTransform(window->wid()) &&
+                                    isNativeIdentityPresentation(*presentation);
+                                const bool sameSize = std::abs(native.w - found->second.visual.w) <= 0.5f &&
+                                    std::abs(native.h - found->second.visual.h) <= 0.5f;
+                                if (found->second.geometry->kind() == core::NativeWindowInteraction::Kind::move ||
+                                    (appKitResetTransform && sameSize)) {
+                                    found->second.geometry->latchMove();
+                                    found->second.nativeOwned = false;
+                                    found->second.interceptedDrag = true;
+                                    if (model) window->virtualRect = *model;
+                                    else {
+                                        window->virtualRect.x = found->second.canvas.x + (pointer.x - found->second.pointer.x) / found->second.scale;
+                                        window->virtualRect.y = found->second.canvas.y + (pointer.y - found->second.pointer.y) / found->second.scale;
+                                    }
+                                    if (m_yabaiBackend.usesTransforms()) {
+                                        const auto physical = display->state().virtualToPhysical(window->virtualRect);
+                                        const bool matches = nativePresentationMatches(*presentation, physical, display->state().scale());
+                                        (void)m_renderer.presentNativeInteraction(*window, physical, display->state().scale(), matches, CACurrentMediaTime());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            suppress = found->second.interceptedDrag;
+        }
     }
+    requestFrame();
+    return suppress;
 }
 
 void WindowManager::endNativeInteraction(std::optional<core::Point> pointer) {
@@ -1728,6 +2138,7 @@ void WindowManager::endNativeInteraction(std::optional<core::Point> pointer) {
         const auto found = m_nativeInteractions.find(window.get());
         if (found != m_nativeInteractions.end()) { found->second.currentPointer = m_nativePointer; found->second.completeAt = m_nativeCommitTime; }
     }
+    requestFrame();
 }
 
 void WindowManager::flushNativeInteractionForPan() {
@@ -1772,6 +2183,7 @@ bool WindowManager::beginDragEverywhere(core::Point pointer) {
     m_dragPointerOffset = {pointer.x - static_cast<float>(visualOrigin.x),
                            pointer.y - static_cast<float>(visualOrigin.y)};
     m_draggedWindow->positionAnimation.reset();
+    requestFrame();
     return true;
 }
 
@@ -1790,6 +2202,7 @@ void WindowManager::dragWindowTo(core::Point pointer) {
     });
     m_draggedWindow->virtualRect.x = virtualPoint.x;
     m_draggedWindow->virtualRect.y = virtualPoint.y;
+    requestFrame();
 }
 
 bool WindowManager::endDragEverywhere(core::Point pointer) {
@@ -1827,6 +2240,7 @@ bool WindowManager::endDragEverywhere(core::Point pointer) {
     m_draggedWindowDisplayId = 0;
     m_dragEverywhereMoved = false;
     m_dragStartVirtualRect.reset();
+    requestFrame();
     return moved;
 }
 
@@ -1840,6 +2254,7 @@ void WindowManager::cancelDragEverywhere() {
     m_draggedWindowDisplayId = 0;
     m_dragEverywhereMoved = false;
     m_dragStartVirtualRect.reset();
+    requestFrame();
 }
 
 void WindowManager::commitNativeInteraction() {
@@ -1858,7 +2273,9 @@ void WindowManager::commitNativeInteraction() {
             const core::Point center{physical.x + physical.w / 2, physical.y + physical.h / 2};
             const bool cameraUnchanged = std::abs(source->camera().x() - session->second.camera.x) <= .01f &&
                 std::abs(source->camera().y() - session->second.camera.y) <= .01f;
-            const bool moved = session->second.geometry && session->second.geometry->kind() == core::NativeWindowInteraction::Kind::move;
+            const bool moved = session->second.nativeOwned
+                ? session->second.nativeMoved
+                : (session->second.geometry && session->second.geometry->kind() == core::NativeWindowInteraction::Kind::move);
             if (moved && session->second.dragged) {
                 if (isIgnoredDisplayAtPoint(center)) {
                     if (core::shouldReleaseToIgnoredDisplay(true, cameraUnchanged, session->second.visual, physical, true))
@@ -1870,6 +2287,16 @@ void WindowManager::commitNativeInteraction() {
                 }
             }
             window->needsGeometryRestore = false;
+            if (session->second.nativeOwned) {
+                window->lastRenderedX = static_cast<float>(std::lround(physical.x));
+                window->lastRenderedY = static_cast<float>(std::lround(physical.y));
+                window->lastRenderedScale = 1;
+                window->overviewPresented = false;
+                window->positionNeedsVerification = false;
+                window->nativeHandoffAttempted = true;
+            }
+        }
+        if (managed) {
             window->lastProgrammaticMoveTime = now;
         }
         WindowTraceScope scope(window->traceGestureId);

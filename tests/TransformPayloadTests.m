@@ -9,7 +9,7 @@
 #include <string.h>
 
 static CGAffineTransform current;
-static int current_level = 0, transform_calls = 0, failures = 0;
+static int current_level = 0, current_sublevel = 0, transform_calls = 0, failures = 0;
 static bool fail_transform = false;
 static bool fail_level = false;
 static CGRect native_frame = {{100, 200}, {640, 480}};
@@ -26,7 +26,10 @@ static CGError SLSSetWindowTransform(int cid, uint32_t wid, CGAffineTransform tr
 }
 static CGError SLSSetWindowSubLevel(int cid, uint32_t wid, int level) {
     if (fail_level) return kCGErrorFailure;
-    current_level = level; return kCGErrorSuccess;
+    current_sublevel = level; return kCGErrorSuccess;
+}
+static CGError SLSGetWindowSubLevel(int cid, uint32_t wid, int *level) {
+    *level = current_sublevel; return kCGErrorSuccess;
 }
 static CGError SLSSetWindowLevel(int cid, uint32_t wid, int level) {
     if (fail_level) return kCGErrorFailure;
@@ -91,6 +94,27 @@ static int scaledRequest(uint8_t op, uint32_t owner, int x, int y, int length, u
     close(pair[0]); close(pair[1]);
     return handled ? ack : -1;
 }
+static int batchRequest(uint32_t owner, uint16_t count, const uint32_t *wids,
+                        const int32_t *xs, const int32_t *ys, const uint32_t *scales, int override_len) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) return -1;
+    char message[512] = {0x19};
+    memcpy(message + 1, &owner, 4);
+    memcpy(message + 5, &count, 2);
+    for (uint16_t i = 0; i < count; ++i) {
+        char *rec = message + 7 + (size_t)i * 16;
+        memcpy(rec, &wids[i], 4);
+        memcpy(rec + 4, &xs[i], 4);
+        memcpy(rec + 8, &ys[i], 4);
+        memcpy(rec + 12, &scales[i], 4);
+    }
+    int length = override_len >= 0 ? override_len : (7 + (int)count * 16);
+    bool handled = minfwm_handle_transform(pair[0], message, length);
+    uint8_t ack = 2;
+    if (handled && read(pair[1], &ack, 1) != 1) ack = 2;
+    close(pair[0]); close(pair[1]);
+    return handled ? ack : -1;
+}
 static int request(uint8_t op, uint32_t owner, int x, int y, int length) {
     return scaledRequest(op, owner, x, y, length, 1000);
 }
@@ -102,9 +126,9 @@ int main(void) {
         expect(request(0x14, owner + 1, 100, -120, 17) == 1, "owner must match socket peer PID");
         expect(request(0x14, owner, 100, -16001, 17) == 1, "unsupported native coordinates are rejected");
         expect(request(0x14, owner, 100, -120, 17) == 0 && current.ty == 120, "translation applies without toggling");
-        current_level = 101;
+        current_sublevel = 101;
         expect(request(0x14, owner, -300, -200, 17) == 0 && current.tx == 300 && current.ty == 200, "second target is absolute");
-        expect(request(0x15, owner, 0, 0, 9) == 0 && current.tx == -100 && current.ty == -200 && current_level == 0,
+        expect(request(0x15, owner, 0, 0, 9) == 0 && current.tx == -100 && current.ty == -200 && current_sublevel == 0,
                "reset restores the native baseline and captured level");
         int count = transform_calls;
         expect(request(0x15, owner, 0, 0, 9) == 0 && transform_calls == count, "reset is idempotent");
@@ -152,16 +176,16 @@ int main(void) {
         expect(request(0x15, owner, 0, 0, 9) == 0 && current.a == 1 && current.d == 1 && current.tx == -700 && current.ty == -600,
                "overview cleanup restores unit scale at the current native frame");
         expect(scaledRequest(0x16, owner, 400, -100, 21, 500) == 0, "atomic handoff fixture applies");
-        current_level = 101;
+        current_sublevel = 101;
         expect(request(0x17, owner, 450, 250, 16) == 1 && disable_calls == 0, "truncated handoff never blocks display updates");
         expect(request(0x17, owner + 1, 450, 250, 17) == 1 && disable_calls == 0, "handoff checks peer ownership before blocking updates");
         expect(request(0x17, owner, 450, 250, 17) == 0 && current.a == 1 && current.tx == -450 && current.ty == -250,
                "atomic handoff moves the native frame and normalizes presentation");
-        expect(native_move_blocked && disable_calls == 1 && enable_calls == 1 && !updates_disabled && current_level == 101,
+        expect(native_move_blocked && disable_calls == 1 && enable_calls == 1 && !updates_disabled && current_sublevel == 101,
                "handoff holds presentation updates through geometry changes and preserves the layer");
         expect(minfwm_transforms[0].wid == 42 && minfwm_transforms[0].transform_restored,
                "native handoff retains layer ownership without an active transform");
-        expect(request(0x15, owner, 0, 0, 9) == 0 && current_level == 0, "final cleanup releases preserved native layer ownership");
+        expect(request(0x15, owner, 0, 0, 9) == 0 && current_sublevel == 0, "final cleanup releases preserved native layer ownership");
         expect(request(0x17, owner, 450, 250, 17) == 1, "native handoff never takes over an unowned window");
         expect(scaledRequest(0x16, owner, 400, -100, 21, 500) == 0, "failed handoff fixture applies");
         fail_move = true;
@@ -187,6 +211,91 @@ int main(void) {
         // Reap interval is monotonic; force the earlier test's owner check through the entry helper.
         expect(minfwm_restore_entry(&minfwm_transforms[0], false) && current.a == 1 && !minfwm_transforms[0].wid,
                "scaled owner recovery uses the same idempotent cleanup");
+
+        // Batch transform tests (0x19)
+        native_frame.origin = CGPointMake(100, 200);
+        current = CGAffineTransformMakeTranslation(-100, -200);
+        {
+            int pair[2];
+            expect(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "socketpair for wid 43 pre-own");
+            char msg[17] = {0x14};
+            uint32_t w43 = 43;
+            int32_t px = 50, py = 60;
+            memcpy(msg + 1, &w43, 4);
+            memcpy(msg + 5, &owner, 4);
+            memcpy(msg + 9, &px, 4);
+            memcpy(msg + 13, &py, 4);
+            uint8_t ack = 2;
+            expect(minfwm_handle_transform(pair[0], msg, 17) && read(pair[1], &ack, 1) == 1 && ack == 0,
+                   "pre-own wid 43 for batch test");
+            close(pair[0]); close(pair[1]);
+        }
+        current = CGAffineTransformMakeTranslation(-100, -200);
+        int base_disable = disable_calls, base_enable = enable_calls, base_transforms = transform_calls;
+        const uint32_t batch_wids[2] = {42, 43};
+        const int32_t batch_xs[2] = {100, 400};
+        const int32_t batch_ys[2] = {-120, -100};
+        const uint32_t batch_scales[2] = {1000, 500};
+        expect(batchRequest(owner, 2, batch_wids, batch_xs, batch_ys, batch_scales, 6) == 1 &&
+               disable_calls == base_disable, "truncated batch header never suspends updates");
+        expect(batchRequest(owner, 2, batch_wids, batch_xs, batch_ys, batch_scales, 7 + 16) == 1 &&
+               disable_calls == base_disable, "batch length mismatch never suspends updates");
+        expect(batchRequest(owner + 1, 2, batch_wids, batch_xs, batch_ys, batch_scales, -1) == 1 &&
+               disable_calls == base_disable, "batch checks peer ownership before suspending updates");
+        const uint32_t bad_scales[2] = {1000, 199};
+        expect(batchRequest(owner, 2, batch_wids, batch_xs, batch_ys, bad_scales, -1) == 1 &&
+               disable_calls == base_disable, "batch validates all scales before suspending updates");
+        expect(batchRequest(owner, 2, batch_wids, batch_xs, batch_ys, batch_scales, -1) == 0 &&
+               disable_calls == base_disable + 1 && enable_calls == base_enable + 1 &&
+               !updates_disabled && transform_calls == base_transforms + 2 &&
+               current.a == 2 && current.d == 2 && current.tx == -800 && current.ty == 200,
+               "batch applies multiple window transforms under a single SLSDisableUpdate/SLSReenableUpdate bracket");
+
+        fail_transform = true;
+        expect(batchRequest(owner, 2, batch_wids, batch_xs, batch_ys, batch_scales, -1) == 1 &&
+               disable_calls == base_disable + 2 && enable_calls == base_enable + 2 && !updates_disabled,
+               "failed batch transform always reenables presentation updates");
+        fail_transform = false;
+
+        fail_disable = true;
+        expect(batchRequest(owner, 2, batch_wids, batch_xs, batch_ys, batch_scales, -1) == 1 &&
+               enable_calls == base_enable + 2 && !updates_disabled,
+               "failed SLSDisableUpdate aborts batch without leaving updates disabled");
+        fail_disable = false;
+
+        expect(request(0x15, owner, 0, 0, 9) == 0, "batch cleanup resets wid 42");
+        {
+            int pair[2];
+            expect(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "socketpair for wid 43 reset");
+            char msg[9] = {0x15};
+            uint32_t w43 = 43;
+            memcpy(msg + 1, &w43, 4);
+            memcpy(msg + 5, &owner, 4);
+            uint8_t ack = 2;
+            expect(minfwm_handle_transform(pair[0], msg, 9) && read(pair[1], &ack, 1) == 1 && ack == 0,
+                   "batch cleanup resets wid 43");
+            close(pair[0]); close(pair[1]);
+        }
+        expect(minfwm_transform_hwm == 0, "high-water mark compacts to zero after all entries are cleared");
+
+        // Sublevel restoration must restore original sublevel (0), not window level (101).
+        current = CGAffineTransformMakeTranslation(-100, -200);
+        current_level = 101;
+        current_sublevel = 0;
+        expect(request(0x14, owner, 100, 120, 17) == 0, "transform succeeds when window level is elevated");
+        current_sublevel = 10;
+        expect(request(0x15, owner, 0, 0, 9) == 0 && current_sublevel == 0 && current_level == 101,
+               "reset restores original sublevel without copying elevated window level into sublevel");
+
+        // Sub-pixel identity transform tolerance (<= 0.5 tx/ty, <= 0.001 a/b/c/d) accepts transform creation,
+        // while larger offset (> 0.5) is still rejected.
+        current = CGAffineTransformMake(1.0005, 0.0004, -0.0004, 0.9995, -native_frame.origin.x + 0.25, -native_frame.origin.y - 0.25);
+        expect(request(0x14, owner, 100, -120, 17) == 0,
+               "sub-pixel identity transform within tolerance allows transform creation");
+        expect(request(0x15, owner, 0, 0, 9) == 0, "cleanup sub-pixel transform entry");
+        current = CGAffineTransformMakeTranslation(-native_frame.origin.x + 2.0, -native_frame.origin.y);
+        expect(request(0x14, owner, 100, -120, 17) == 1,
+               "transform outside identity tolerance is still rejected");
 
     }
     return failures ? 1 : 0;

@@ -137,6 +137,206 @@ struct WindowInteractionTestAccess {
         manager.m_nativeCandidates.clear();  manager.m_nativeInteractions.clear(); 
         manager.m_windowHitTestSnapshot.clear(); manager.m_displays.clear();
         manager.m_readNativePresentation = readNativeWindowPresentation;
+
+        // Desktop wallpaper detection: Finder's empty desktop is AXGroup + AXDesktop.
+        expect(isDesktopWallpaperAXRole(CFSTR("AXGroup"), CFSTR("AXDesktop")),
+               "Finder AXGroup/AXDesktop is recognized as empty desktop wallpaper");
+        expect(!isDesktopWallpaperAXRole(CFSTR("AXGroup"), CFSTR("AXUnknown")),
+               "non-desktop AXGroup is not treated as empty desktop wallpaper");
+        expect(!isDesktopWallpaperAXRole(CFSTR("AXGroup"), nullptr),
+               "AXGroup without subrole is not treated as empty desktop wallpaper");
+        expect(!isDesktopWallpaperAXRole(CFSTR("AXImage"), nullptr),
+               "desktop icon AXImage is not treated as empty desktop wallpaper");
+        expect(isDesktopWallpaperAXRole(CFSTR("AXScrollArea"), nullptr),
+               "AXScrollArea remains accepted as desktop wallpaper");
+
+        const int desktopLayer = CGWindowLevelForKey(kCGDesktopIconWindowLevelKey);
+        auto finderBounds = CFRef<CFDictionaryRef>::adopt(
+            CGRectCreateDictionaryRepresentation(CGRectMake(0, 0, 1920, 1080)));
+        auto windowBounds = CFRef<CFDictionaryRef>::adopt(
+            CGRectCreateDictionaryRepresentation(CGRectMake(500, 100, 400, 400)));
+        NSDictionary* finderDesktop = @{
+            (__bridge NSString*)kCGWindowOwnerPID: @(100),
+            (__bridge NSString*)kCGWindowAlpha: @(1.0),
+            (__bridge NSString*)kCGWindowLayer: @(desktopLayer),
+            (__bridge NSString*)kCGWindowBounds: (__bridge NSDictionary*)finderBounds.get(),
+        };
+        NSDictionary* normalWindow = @{
+            (__bridge NSString*)kCGWindowOwnerPID: @(200),
+            (__bridge NSString*)kCGWindowAlpha: @(1.0),
+            (__bridge NSString*)kCGWindowLayer: @(0),
+            (__bridge NSString*)kCGWindowBounds: (__bridge NSDictionary*)windowBounds.get(),
+        };
+        NSArray* windowList = @[normalWindow, finderDesktop];
+        expect(isDesktopWallpaperWindowList((__bridge CFArrayRef)windowList, CGPointMake(100, 100), 999, desktopLayer),
+               "point only covered by Finder desktop layer is eligible for desktop drag");
+        expect(!isDesktopWallpaperWindowList((__bridge CFArrayRef)windowList, CGPointMake(600, 200), 999, desktopLayer),
+               "point covered by layer-0 window is rejected for desktop drag");
+
+        // Outer resize halo hit-test (eventWindow == 0, pointer 6pt outside visual rect)
+        manager.m_displays.push_back(std::make_unique<Display>(1, core::Rect{0, 0, 1920, 1080}));
+        auto& haloDisplay = *manager.m_displays.front();
+        auto haloWin = std::make_shared<ClientWindow>(nullptr, 77);
+        haloWin->virtualRect = {400, 200, 600, 400};
+        haloWin->virtualCoordinatesInitialized = true;
+        haloDisplay.windowPool().m_windows.push_back(haloWin);
+        haloDisplay.windowPool().m_windowsByWID.emplace(77, haloWin);
+        manager.m_readNativePresentation = [&](uint32_t) -> std::optional<NativeWindowPresentation> {
+            return NativeWindowPresentation{CGRectMake(400, 200, 600, 400), CGAffineTransformMakeTranslation(-400, -200)};
+        };
+        expect(manager.isPointInManagedWindowHalo({394, 300}), "outer resize halo is detected around managed window");
+        manager.beginNativeInteraction({394, 300}, 0);
+        expect(manager.m_nativeInteractions.size() == 1 && manager.m_nativeInteractions.contains(haloWin.get()),
+               "outer resize halo click with eventWindow=0 selects the managed window");
+        manager.m_nativePointerHeld = false; manager.m_nativeCommitPending = false;
+        manager.m_nativeCandidates.clear(); manager.m_nativeInteractions.clear();
+        manager.m_nativeWindow.reset(); manager.m_displays.clear();
+        manager.m_readNativePresentation = readNativeWindowPresentation;
+
+        // Native identity presentation check
+        expect(isNativeIdentityPresentation({CGRectMake(120, 80, 500, 400), CGAffineTransformMakeTranslation(-120, -80)}),
+               "exact -origin translation is recognized as native identity presentation");
+        expect(!isNativeIdentityPresentation({CGRectMake(120, 80, 500, 400), CGAffineTransformMakeTranslation(-300, -80)}),
+               "offset transform is not native identity presentation");
+
+        // Above-menubar (visual.y < usableBounds.y) native interactions:
+        // 1) Normal click preserves transform & visual.y;
+        // 2) Drag / resize where AppKit resets transform yields ownership cleanly without snap-back.
+        manager.m_displays.push_back(std::make_unique<Display>(1, core::Rect{0, 0, 1920, 1080}, nullptr, core::Rect{0, 37, 1920, 1043}));
+        auto& aboveDisplay = *manager.m_displays.front();
+        auto aboveWin = std::make_shared<ClientWindow>(nullptr, 88);
+        aboveWin->virtualRect = {200, -100, 640, 480};
+        aboveWin->virtualCoordinatesInitialized = true;
+        aboveDisplay.windowPool().m_windows.push_back(aboveWin);
+        aboveDisplay.windowPool().m_windowsByWID.emplace(88, aboveWin);
+        auto aboveNative = CGRectMake(200, 37, 640, 480);
+        auto aboveTransform = CGAffineTransformMakeTranslation(-200, 100);
+        manager.m_readNativePresentation = [&](uint32_t) -> std::optional<NativeWindowPresentation> {
+            return NativeWindowPresentation{aboveNative, aboveTransform};
+        };
+        manager.m_yabaiBackend.m_transformed.insert(88);
+        manager.beginNativeInteraction({400, 200}, 88);
+        manager.endNativeInteraction(core::Point{400, 200});
+        manager.m_nativeInteractions.at(aboveWin.get()).completeAt = 0;
+        manager.commitNativeInteraction();
+        expect(manager.m_yabaiBackend.hasTransform(88) && aboveWin->virtualRect.y == -100,
+               "normal click on window above menu bar preserves transform and virtual y");
+
+        // Titlebar drag above menu bar: intercepts drag and preserves transform without snapping to native y.
+        manager.beginNativeInteraction({400, 38}, 88);
+        aboveNative = CGRectMake(240, 50, 640, 480);
+        aboveTransform = CGAffineTransformMakeTranslation(-240, -50);
+        expect(manager.noteNativeDrag({440, 50}),
+               "titlebar drag on window above menu bar latches zero-fight drag suppression");
+        expect(manager.updateNativeInteraction(aboveWin, 10.0) &&
+               manager.m_yabaiBackend.hasTransform(88) &&
+               aboveWin->virtualRect.x == 240 && aboveWin->virtualRect.y == -88,
+               "drag on window above menu bar preserves transform and tracks pointer delta without snapping to native y");
+        expect(manager.noteNativeDrag({460, 70}),
+               "subsequent drag events stay suppressed from AppKit");
+        expect(manager.updateNativeInteraction(aboveWin, 10.05) &&
+               aboveWin->virtualRect.x == 260 && aboveWin->virtualRect.y == -68,
+               "suppressed drag continues tracking pointer delta smoothly");
+        manager.endNativeInteraction(core::Point{460, 70});
+        manager.m_nativeInteractions.at(aboveWin.get()).completeAt = 0;
+        manager.commitNativeInteraction();
+        expect(manager.m_nativeInteractions.empty() && aboveWin->virtualRect.x == 260 && aboveWin->virtualRect.y == -68,
+               "drag commit above menu bar preserves offscreen y");
+
+        // Transform-intact bottom-right resize above menu bar: not suppressed, keeps offscreen origin,
+        // updates size only, and preserves transform/render cache on commit.
+        aboveWin->virtualRect = {200, -100, 640, 480};
+        aboveWin->lastRenderedX = 200;
+        aboveWin->lastRenderedY = -100;
+        aboveNative = CGRectMake(200, 37, 640, 480);
+        aboveTransform = CGAffineTransformMakeTranslation(-200, 100);
+        manager.m_yabaiBackend.m_transformed.insert(88);
+        manager.beginNativeInteraction({838, 375}, 88);
+        aboveNative = CGRectMake(200, 37, 700, 540);
+        expect(!manager.noteNativeDrag({900, 435}),
+               "resize on window above menu bar is not suppressed so AppKit can resize native bounds");
+        expect(manager.updateNativeInteraction(aboveWin, 11.0) &&
+               manager.m_yabaiBackend.hasTransform(88) &&
+               aboveWin->virtualRect.x == 200 && aboveWin->virtualRect.y == -100 &&
+               aboveWin->virtualRect.w == 700 && aboveWin->virtualRect.h == 540,
+               "transform-intact bottom-right resize keeps offscreen origin and updates size only");
+        manager.endNativeInteraction(core::Point{900, 435});
+        manager.m_nativeInteractions.at(aboveWin.get()).completeAt = 0;
+        manager.commitNativeInteraction();
+        expect(manager.m_nativeInteractions.empty() && manager.m_yabaiBackend.hasTransform(88) &&
+               aboveWin->virtualRect.x == 200 && aboveWin->virtualRect.y == -100 &&
+               !std::isnan(aboveWin->lastRenderedX) && !std::isnan(aboveWin->lastRenderedY),
+               "transform-intact resize commit preserves transform and render cache without reset");
+
+        // Resize where AppKit resets transform (e.g. top-edge resize): yields to AppKit instead of fighting.
+        aboveWin->virtualRect = {200, -100, 640, 480};
+        aboveNative = CGRectMake(200, 37, 640, 480);
+        aboveTransform = CGAffineTransformMakeTranslation(-200, 100);
+        manager.m_yabaiBackend.m_transformed.insert(88);
+        manager.beginNativeInteraction({500, 38}, 88);
+        aboveNative = CGRectMake(200, 37, 640, 540);
+        aboveTransform = CGAffineTransformMakeTranslation(-200, -37);
+        expect(!manager.noteNativeDrag({500, 20}),
+               "resize where AppKit resets transform is not suppressed");
+        expect(manager.updateNativeInteraction(aboveWin, 12.0) &&
+               !manager.m_yabaiBackend.hasTransform(88) &&
+               aboveWin->virtualRect.y == 37 && aboveWin->virtualRect.h == 540,
+               "resize where AppKit resets transform yields ownership to AppKit without fighting");
+        manager.endNativeInteraction(core::Point{500, 20});
+        manager.m_nativeInteractions.at(aboveWin.get()).completeAt = 0;
+        manager.commitNativeInteraction();
+        expect(manager.m_nativeInteractions.empty() && !manager.m_yabaiBackend.hasTransform(88) &&
+               aboveWin->lastRenderedX == 200 && aboveWin->lastRenderedY == 37 && aboveWin->nativeHandoffAttempted,
+               "native-owned resize commit updates render cache and does not re-apply transform");
+
+        // Dragging a normal window upward past usableBounds.y transitions smoothly to interceptedDrag.
+        aboveWin->virtualRect = {200, 60, 640, 480};
+        aboveNative = CGRectMake(200, 60, 640, 480);
+        aboveTransform = CGAffineTransformMakeTranslation(-200, -60);
+        manager.beginNativeInteraction({400, 80}, 88);
+        manager.noteNativeDrag({400, 20});
+        aboveNative = CGRectMake(200, 37, 640, 480);
+        aboveTransform = CGAffineTransformMakeTranslation(-200, -37);
+        expect(manager.updateNativeInteraction(aboveWin, 13.0) &&
+               aboveWin->virtualRect.y == 0 &&
+               manager.m_nativeInteractions.at(aboveWin.get()).interceptedDrag,
+               "dragging upward past usableBounds.y transitions smoothly to interceptedDrag");
+        manager.endNativeInteraction(core::Point{400, 20});
+        manager.m_nativeInteractions.at(aboveWin.get()).completeAt = 0;
+        manager.commitNativeInteraction();
+
+        // Unmanaged eventWindow must not leave m_nativePointerHeld/m_nativeCommitPending stuck true;
+        // frontmost window resize halo must not be stolen by a background eventWindow.
+        manager.beginNativeInteraction({500, 500}, 999);
+        expect(!manager.m_nativePointerHeld && !manager.m_nativeCommitPending,
+               "unmanaged eventWindow does not latch native pointer held or commit pending");
+        auto bgWin = std::make_shared<ClientWindow>(nullptr, 89);
+        bgWin->virtualRect = {0, 0, 1200, 900};
+        bgWin->virtualCoordinatesInitialized = true;
+        aboveDisplay.windowPool().m_windows.push_back(bgWin);
+        aboveDisplay.windowPool().m_windowsByWID.emplace(89, bgWin);
+        aboveWin->virtualRect = {200, 100, 640, 480};
+        manager.m_sessionWindowOrder = {88, 89};
+        manager.beginNativeInteraction({194, 200}, 89);
+        expect(manager.m_nativeWindow.lock() == aboveWin,
+               "frontmost window outer resize halo is not stolen by background eventWindow");
+        manager.endNativeInteraction();
+
+        // commitNativeInteraction updates lastProgrammaticMoveTime even on observation timeout.
+        readOK = false;
+        aboveWin->lastProgrammaticMoveTime = 0;
+        manager.m_nativeInteractions.at(aboveWin.get()).completeAt = 0;
+        manager.commitNativeInteraction();
+        expect(aboveWin->lastProgrammaticMoveTime > 0 && manager.m_nativeInteractions.empty(),
+               "timeout commit still sets lastProgrammaticMoveTime to block late AX overwrite");
+        readOK = true;
+        manager.m_sessionWindowOrder.clear();
+
+        manager.m_nativePointerHeld = false; manager.m_nativeCommitPending = false;
+        manager.m_nativeCandidates.clear(); manager.m_nativeInteractions.clear();
+        manager.m_nativeWindow.reset(); manager.m_displays.clear();
+        manager.m_yabaiBackend.m_transformed.clear();
+        manager.m_readNativePresentation = readNativeWindowPresentation;
         return failures;
     }
 };

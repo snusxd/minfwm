@@ -18,6 +18,7 @@ extern CGError SLSDisableUpdate(int cid);
 extern CGError SLSReenableUpdate(int cid);
 extern CGError SLSSetWindowLevel(int cid, uint32_t wid, int level);
 extern CGError SLSGetWindowLevel(int cid, uint32_t wid, int *level);
+extern CGError SLSGetWindowSubLevel(int cid, uint32_t wid, int *level);
 #endif
 
 struct minfwm_transform_entry {
@@ -31,6 +32,45 @@ struct minfwm_transform_entry {
     int original_window_level;
 };
 static struct minfwm_transform_entry minfwm_transforms[4096];
+static size_t minfwm_transform_hwm = 0;
+
+static void minfwm_compact_hwm(void)
+{
+    while (minfwm_transform_hwm > 0 && minfwm_transforms[minfwm_transform_hwm - 1].wid == 0) {
+        --minfwm_transform_hwm;
+    }
+}
+
+static void minfwm_commit_entry(struct minfwm_transform_entry *entry)
+{
+    size_t idx = (size_t)(entry - minfwm_transforms);
+    if (idx + 1 > minfwm_transform_hwm) {
+        minfwm_transform_hwm = idx + 1;
+    }
+}
+
+static void minfwm_clear_entry(struct minfwm_transform_entry *entry)
+{
+    entry->wid = 0;
+    minfwm_compact_hwm();
+}
+
+static void minfwm_find_or_free_entry(uint32_t wid,
+                                       struct minfwm_transform_entry **entry_out,
+                                       struct minfwm_transform_entry **free_out)
+{
+    struct minfwm_transform_entry *entry = NULL;
+    struct minfwm_transform_entry *free_entry = NULL;
+    for (size_t i = 0; i < minfwm_transform_hwm; ++i) {
+        if (minfwm_transforms[i].wid == wid) entry = &minfwm_transforms[i];
+        if (!minfwm_transforms[i].wid && !free_entry) free_entry = &minfwm_transforms[i];
+    }
+    if (!free_entry && minfwm_transform_hwm < 4096) {
+        free_entry = &minfwm_transforms[minfwm_transform_hwm];
+    }
+    *entry_out = entry;
+    *free_out = free_entry;
+}
 
 static bool minfwm_process_identity(pid_t pid, uint64_t *sec, uint64_t *usec)
 {
@@ -41,29 +81,21 @@ static bool minfwm_process_identity(pid_t pid, uint64_t *sec, uint64_t *usec)
     return true;
 }
 
-static int minfwm_window_level(uint32_t wid)
-{
-    int level = 0;
-    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid);
-    if (list && CFArrayGetCount(list) == 1) {
-        CFDictionaryRef info = CFArrayGetValueAtIndex(list, 0);
-        CFNumberRef number = CFDictionaryGetValue(info, kCGWindowLayer);
-        if (number && CFGetTypeID(number) == CFNumberGetTypeID()) CFNumberGetValue(number, kCFNumberIntType, &level);
-    }
-    if (list) CFRelease(list);
-    return level;
-}
-
 static bool minfwm_get_window_level(uint32_t wid, int *level)
 {
     return SLSGetWindowLevel(SLSMainConnectionID(), wid, level) == kCGErrorSuccess;
+}
+
+static bool minfwm_get_window_sublevel(uint32_t wid, int *level)
+{
+    return SLSGetWindowSubLevel(SLSMainConnectionID(), wid, level) == kCGErrorSuccess;
 }
 
 static bool minfwm_restore_entry(struct minfwm_transform_entry *entry, bool process_exit)
 {
     int cid = SLSMainConnectionID(), window_owner = 0;
     if (SLSGetWindowOwner(cid, entry->wid, &window_owner) != kCGErrorSuccess) {
-        entry->wid = 0; // Destroyed windows need no restoration.
+        minfwm_clear_entry(entry); // Destroyed windows need no restoration.
         return true;
     }
     if (entry->has_transform && !entry->transform_restored) {
@@ -87,7 +119,7 @@ static bool minfwm_restore_entry(struct minfwm_transform_entry *entry, bool proc
         restored = (SLSSetWindowLevel(cid, entry->wid, entry->original_window_level) == kCGErrorSuccess) && restored;
         if (restored) entry->pinned = false;
     }
-    if (restored && !entry->has_transform && !entry->pinned) entry->wid = 0;
+    if (restored && !entry->has_transform && !entry->pinned) minfwm_clear_entry(entry);
     return restored;
 }
 
@@ -99,40 +131,156 @@ static void minfwm_reap_transforms(void)
     double time = now.tv_sec + now.tv_nsec / 1e9;
     if (time - last_check < 0.25) return;
     last_check = time;
-    for (size_t i = 0; i < 4096; ++i) {
+
+    struct {
+        pid_t pid;
+        bool valid;
+        uint64_t sec;
+        uint64_t usec;
+    } pid_cache[32];
+    size_t cache_count = 0;
+
+    size_t limit = minfwm_transform_hwm;
+    for (size_t i = 0; i < limit; ++i) {
         struct minfwm_transform_entry *entry = &minfwm_transforms[i];
         if (!entry->wid) continue;
+
+        bool valid = false;
         uint64_t sec = 0, usec = 0;
-        if (!minfwm_process_identity(entry->owner, &sec, &usec) ||
-            sec != entry->start_sec || usec != entry->start_usec) {
+        bool cached = false;
+        for (size_t c = 0; c < cache_count; ++c) {
+            if (pid_cache[c].pid == entry->owner) {
+                valid = pid_cache[c].valid;
+                sec = pid_cache[c].sec;
+                usec = pid_cache[c].usec;
+                cached = true;
+                break;
+            }
+        }
+        if (!cached) {
+            valid = minfwm_process_identity(entry->owner, &sec, &usec);
+            if (cache_count < 32) {
+                pid_cache[cache_count].pid = entry->owner;
+                pid_cache[cache_count].valid = valid;
+                pid_cache[cache_count].sec = sec;
+                pid_cache[cache_count].usec = usec;
+                ++cache_count;
+            }
+        }
+        if (!valid || sec != entry->start_sec || usec != entry->start_usec) {
             (void)minfwm_restore_entry(entry, true); // Retry on the next watchdog pass if it fails.
         }
     }
 }
 
-static bool minfwm_handle_transform(int sockfd, const char *message, int length)
+static bool minfwm_transform_near_identity(CGAffineTransform actual, CGRect native_frame)
+{
+    return fabs(actual.a - 1.0) <= 0.001 &&
+           fabs(actual.b) <= 0.001 &&
+           fabs(actual.c) <= 0.001 &&
+           fabs(actual.d - 1.0) <= 0.001 &&
+           fabs(actual.tx + native_frame.origin.x) <= 0.5 &&
+           fabs(actual.ty + native_frame.origin.y) <= 0.5;
+}
+
+static bool minfwm_apply_window_transform(int cid, uint32_t wid, pid_t peer,
+                                          uint64_t sec, uint64_t usec,
+                                          int32_t x, int32_t y, uint32_t scale)
+{
+    struct minfwm_transform_entry *entry = NULL, *free_entry = NULL;
+    minfwm_find_or_free_entry(wid, &entry, &free_entry);
+    if (entry && entry->owner != peer) return false;
+    if (!entry) {
+        if (!free_entry) return false;
+        CGAffineTransform original;
+        CGRect native_frame;
+        if (SLSGetWindowTransform(cid, wid, &original) != kCGErrorSuccess ||
+            SLSGetWindowBounds(cid, wid, &native_frame) != kCGErrorSuccess ||
+            !minfwm_transform_near_identity(original, native_frame)) return false;
+        int sublevel = 0;
+        (void)minfwm_get_window_sublevel(wid, &sublevel);
+        int window_level = 0;
+        (void)minfwm_get_window_level(wid, &window_level);
+        entry = free_entry;
+        *entry = (struct minfwm_transform_entry){wid, peer, sec, usec, false, true, false, sublevel, window_level};
+        minfwm_commit_entry(entry);
+    }
+    entry->has_transform = true;
+    entry->transform_restored = false;
+    // WindowServer expects the inverse presentation transform: native local
+    // coordinates = (screen coordinates - presentation origin) / scale.
+    CGFloat inverse = 1000.0 / scale;
+    CGAffineTransform transform = CGAffineTransformMake(inverse, 0, 0, inverse, -x * inverse, -y * inverse);
+    return SLSSetWindowTransform(cid, wid, transform) == kCGErrorSuccess;
+}
+
+static bool minfwm_handle_transform_with_peer(int sockfd, pid_t peer, const char *message, int length)
 {
     if (length < 1 || ((uint8_t)message[0] != 0x14 && (uint8_t)message[0] != 0x15 &&
         (uint8_t)message[0] != 0x16 && (uint8_t)message[0] != 0x17 &&
-        (uint8_t)message[0] != 0x18)) return false;
+        (uint8_t)message[0] != 0x18 && (uint8_t)message[0] != 0x19)) return false;
     uint8_t ack = 1;
-    bool pin_command = (uint8_t)message[0] == 0x18;
-    bool overview = (uint8_t)message[0] == 0x16;
-    bool native = (uint8_t)message[0] == 0x17;
-    bool apply = (uint8_t)message[0] != 0x15;
+    uint8_t op = (uint8_t)message[0];
+    if (peer <= 0) goto respond;
+
+    if (op == 0x19) {
+        if (length < 7) goto respond;
+        uint32_t owner = 0;
+        uint16_t count = 0;
+        memcpy(&owner, message + 1, 4);
+        memcpy(&count, message + 5, 2);
+        if (owner > INT_MAX || (uint32_t)peer != owner || length != 7 + (int)count * 16) goto respond;
+        if (count == 0) {
+            ack = 0;
+            goto respond;
+        }
+        for (uint16_t i = 0; i < count; ++i) {
+            const char *rec = message + 7 + (size_t)i * 16;
+            uint32_t wid = 0, scale = 0;
+            int32_t x = 0, y = 0;
+            memcpy(&wid, rec, 4);
+            memcpy(&x, rec + 4, 4);
+            memcpy(&y, rec + 8, 4);
+            memcpy(&scale, rec + 12, 4);
+            if (!wid || x < -16000 || x > 16000 || y < -16000 || y > 16000 ||
+                scale < 200 || scale > 1000) goto respond;
+        }
+        uint64_t sec = 0, usec = 0;
+        if (!minfwm_process_identity(peer, &sec, &usec)) goto respond;
+        int cid = SLSMainConnectionID();
+        if (SLSDisableUpdate(cid) != kCGErrorSuccess) goto respond;
+        bool all_ok = true;
+        for (uint16_t i = 0; i < count; ++i) {
+            const char *rec = message + 7 + (size_t)i * 16;
+            uint32_t wid = 0, scale = 0;
+            int32_t x = 0, y = 0;
+            memcpy(&wid, rec, 4);
+            memcpy(&x, rec + 4, 4);
+            memcpy(&y, rec + 8, 4);
+            memcpy(&scale, rec + 12, 4);
+            if (!minfwm_apply_window_transform(cid, wid, peer, sec, usec, x, y, scale)) {
+                all_ok = false;
+            }
+        }
+        bool enabled = SLSReenableUpdate(cid) == kCGErrorSuccess;
+        if (!enabled && SLSReenableUpdate(cid) != kCGErrorSuccess) {
+            fprintf(stderr, "minfwm: failed to resume WindowServer presentation updates\n");
+        }
+        ack = (all_ok && enabled) ? 0 : 1;
+        goto respond;
+    }
+
+    bool pin_command = op == 0x18;
+    bool overview = op == 0x16;
+    bool native = op == 0x17;
+    bool apply = op != 0x15;
     if (length != (pin_command ? 10 : overview ? 21 : apply ? 17 : 9)) goto respond;
     uint32_t wid, owner;
     memcpy(&wid, message + 1, 4);
     memcpy(&owner, message + 5, 4);
-    pid_t peer = 0;
-    socklen_t peer_size = sizeof(peer);
-    if (!wid || owner > INT_MAX ||
-        getsockopt(sockfd, SOL_LOCAL, LOCAL_PEERPID, &peer, &peer_size) != 0 || (uint32_t)peer != owner) goto respond;
+    if (!wid || owner > INT_MAX || (uint32_t)peer != owner) goto respond;
     struct minfwm_transform_entry *entry = NULL, *free_entry = NULL;
-    for (size_t i = 0; i < 4096; ++i) {
-        if (minfwm_transforms[i].wid == wid) entry = &minfwm_transforms[i];
-        if (!minfwm_transforms[i].wid && !free_entry) free_entry = &minfwm_transforms[i];
-    }
+    minfwm_find_or_free_entry(wid, &entry, &free_entry);
     if (entry && entry->owner != peer) goto respond;
     if (pin_command) {
         if (message[9] > 1) goto respond;
@@ -152,6 +300,7 @@ static bool minfwm_handle_transform(int sockfd, const char *message, int length)
             entry->start_usec = usec;
             entry->transform_restored = true;
             entry->original_window_level = original_window_level;
+            minfwm_commit_entry(entry);
             created_entry = true;
         }
         if (!entry) { ack = 0; goto respond; }
@@ -162,13 +311,13 @@ static bool minfwm_handle_transform(int sockfd, const char *message, int length)
                 if (!entry->pinned) entry->original_window_level = original_window_level;
                 entry->pinned = true;
             } else if (created_entry) {
-                entry->wid = 0;
+                minfwm_clear_entry(entry);
             }
         } else {
             ack = !entry->pinned || SLSSetWindowLevel(cid, wid, entry->original_window_level) == kCGErrorSuccess ? 0 : 1;
             if (!ack) {
                 entry->pinned = false;
-                if (!entry->has_transform) entry->wid = 0;
+                if (!entry->has_transform) minfwm_clear_entry(entry);
             }
         }
         goto respond;
@@ -217,28 +366,21 @@ static bool minfwm_handle_transform(int sockfd, const char *message, int length)
     uint32_t scale = 1000;
     if (overview) memcpy(&scale, message + 17, 4);
     if (scale < 200 || scale > 1000) goto respond;
-    if (!entry) {
-        if (!free_entry) goto respond;
-        CGAffineTransform original;
-        CGRect native_frame;
-        uint64_t sec, usec;
-        if (!minfwm_process_identity(peer, &sec, &usec) ||
-            SLSGetWindowTransform(SLSMainConnectionID(), wid, &original) != kCGErrorSuccess ||
-            SLSGetWindowBounds(SLSMainConnectionID(), wid, &native_frame) != kCGErrorSuccess ||
-            !CGAffineTransformEqualToTransform(original,
-                CGAffineTransformMakeTranslation(-native_frame.origin.x, -native_frame.origin.y))) goto respond;
-        entry = free_entry;
-        *entry = (struct minfwm_transform_entry){wid, peer, sec, usec, false, true, false,
-            minfwm_window_level(wid), minfwm_window_level(wid)};
-    }
-    entry->has_transform = true;
-    entry->transform_restored = false;
-    // WindowServer expects the inverse presentation transform: native local
-    // coordinates = (screen coordinates - presentation origin) / scale.
-    CGFloat inverse = 1000.0 / scale;
-    CGAffineTransform transform = CGAffineTransformMake(inverse, 0, 0, inverse, -x * inverse, -y * inverse);
-    ack = SLSSetWindowTransform(SLSMainConnectionID(), wid, transform) == kCGErrorSuccess ? 0 : 1;
+    uint64_t sec = 0, usec = 0;
+    if (!entry && !minfwm_process_identity(peer, &sec, &usec)) goto respond;
+    ack = minfwm_apply_window_transform(SLSMainConnectionID(), wid, peer, sec, usec, x, y, scale) ? 0 : 1;
 respond:
     (void)send(sockfd, &ack, 1, MSG_NOSIGNAL);
     return true;
+}
+
+static bool minfwm_handle_transform(int sockfd, const char *message, int length)
+{
+    if (length < 1 || ((uint8_t)message[0] != 0x14 && (uint8_t)message[0] != 0x15 &&
+        (uint8_t)message[0] != 0x16 && (uint8_t)message[0] != 0x17 &&
+        (uint8_t)message[0] != 0x18 && (uint8_t)message[0] != 0x19)) return false;
+    pid_t peer = 0;
+    socklen_t peer_size = sizeof(peer);
+    if (getsockopt(sockfd, SOL_LOCAL, LOCAL_PEERPID, &peer, &peer_size) != 0) peer = 0;
+    return minfwm_handle_transform_with_peer(sockfd, peer, message, length);
 }

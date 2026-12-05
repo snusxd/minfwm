@@ -23,6 +23,9 @@ public:
     virtual ~WindowBackend() = default;
 
     virtual BackendResult move(AXUIElementRef element, uint32_t wid, int x, int y) = 0;
+    virtual BackendResult move(AXUIElementRef element, uint32_t wid, int x, int y, bool /*preserveTransformOnFailure*/) {
+        return move(element, wid, x, y);
+    }
     // A native interaction must retain presentation even on an uncertain ACK.
     virtual BackendResult movePreservingTransform(AXUIElementRef, uint32_t, int, int) { return {BackendCode::unsupported}; }
     virtual BackendResult moveNative(AXUIElementRef, uint32_t, int, int) { return {BackendCode::unsupported}; }
@@ -39,6 +42,8 @@ public:
     virtual bool supportsOverview() const { return false; }
     virtual BackendResult presentOverview(AXUIElementRef, uint32_t, int, int, float) { return {BackendCode::unsupported}; }
     virtual BackendResult presentOverviewPreservingTransform(AXUIElementRef, uint32_t, int, int, float) { return {BackendCode::unsupported}; }
+    virtual void beginFrameBatch() {}
+    virtual void endFrameBatch() {}
     virtual BackendResult restore(AXUIElementRef element, uint32_t wid, int x, int y,
                                   float width, float height) {
         const BackendResult moved = move(element, wid, x, y);

@@ -65,6 +65,7 @@ final class ConfigStore: ObservableObject {
 
     private var serviceProcess: Process?
     private var rawConfigText: String? = nil
+    private var serviceStatusGeneration: UInt64 = 0
 
     var configURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -121,6 +122,7 @@ final class ConfigStore: ObservableObject {
         proc.standardError = Pipe()
         proc.terminationHandler = { [weak self] _ in
             Task { @MainActor in
+                self?.serviceStatusGeneration &+= 1
                 self?.isServiceRunning = false
                 self?.serviceProcess = nil
             }
@@ -128,6 +130,7 @@ final class ConfigStore: ObservableObject {
 
         do {
             try proc.run()
+            serviceStatusGeneration &+= 1
             serviceProcess = proc
             isServiceRunning = true
             statusMessage = nil
@@ -137,17 +140,21 @@ final class ConfigStore: ObservableObject {
     }
 
     func stopService() {
+        serviceStatusGeneration &+= 1
         if let proc = serviceProcess, proc.isRunning {
             proc.terminate()
             serviceProcess = nil
-        } else {
+            isServiceRunning = false
+            return
+        }
+        isServiceRunning = false
+        Task.detached(priority: .userInitiated) {
             let pkill = Process()
             pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
             pkill.arguments = ["-f", "minfwm (service|daemon)"]
             try? pkill.run()
             pkill.waitUntilExit()
         }
-        isServiceRunning = false
     }
 
     func reloadService() {
@@ -182,12 +189,28 @@ final class ConfigStore: ObservableObject {
             isServiceRunning = true
             return
         }
+        serviceStatusGeneration &+= 1
+        let generation = serviceStatusGeneration
+        Task.detached(priority: .utility) { [weak self] in
+            let running = Self.isExternalServiceRunning()
+            await MainActor.run { [weak self] in
+                guard let self, self.serviceStatusGeneration == generation else { return }
+                if let proc = self.serviceProcess, proc.isRunning {
+                    self.isServiceRunning = true
+                } else {
+                    self.isServiceRunning = running
+                }
+            }
+        }
+    }
+
+    private nonisolated static func isExternalServiceRunning() -> Bool {
         let pgrep = Process()
         pgrep.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
         pgrep.arguments = ["-f", "minfwm (service|daemon)"]
         try? pgrep.run()
         pgrep.waitUntilExit()
-        isServiceRunning = (pgrep.terminationStatus == 0)
+        return pgrep.terminationStatus == 0
     }
 
     private func findMinfwmBinary() -> URL? {

@@ -22,7 +22,7 @@ public:
         const bool resized = std::abs(native.w - m_native.w) > 0.5f || std::abs(native.h - m_native.h) > 0.5f;
         const bool moved = std::abs(native.x - m_native.x) > 0.5f || std::abs(native.y - m_native.y) > 0.5f;
         Kind kind = m_kind;
-        if (dragging && resized) kind = Kind::resize;
+        if (dragging && resized && kind == Kind::stationary) kind = Kind::resize;
         else if (dragging && moved && kind == Kind::stationary) kind = Kind::move;
         Rect result = m_canvas;
         // Native dimensions are logical window units. Inverse projection of a
@@ -43,6 +43,9 @@ public:
         if (!valid(result)) return {};
         m_kind = kind;
         return result;
+    }
+    void latchMove() {
+        if (m_kind == Kind::stationary) m_kind = Kind::move;
     }
     Kind kind() const { return m_kind; }
 private:

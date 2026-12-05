@@ -360,9 +360,9 @@ final class UpdateManager: ObservableObject {
         var didMountDMG = false
         var keepWorkDirForHelper = false
 
-        defer {
-            if didMountDMG {
-                _ = Self.detachDMG(at: mountPoint)
+        func cleanup(detachIfNeeded: Bool) async {
+            if detachIfNeeded {
+                _ = await Self.detachDMG(at: mountPoint)
             }
             if !keepWorkDirForHelper {
                 try? fileManager.removeItem(at: workDir)
@@ -385,64 +385,72 @@ final class UpdateManager: ObservableObject {
                 let (sumData, sumResponse) = try await session.data(for: sumRequest)
                 guard let http = sumResponse as? HTTPURLResponse, http.statusCode == 200 else {
                     state = .error("Failed to download SHA256SUMS.txt for verification.")
+                    await cleanup(detachIfNeeded: false)
                     return
                 }
                 guard let sumText = String(data: sumData, encoding: .utf8),
                       let expectedHash = Self.parseSHA256Sums(sumText, forFileName: release.dmgName) else {
                     state = .error("Missing checksum entry for \(release.dmgName) in SHA256SUMS.txt.")
+                    await cleanup(detachIfNeeded: false)
                     return
                 }
                 guard expectedHash.caseInsensitiveCompare(computedSHA256) == .orderedSame else {
                     state = .error("Checksum verification failed for \(release.dmgName).")
+                    await cleanup(detachIfNeeded: false)
                     return
                 }
             }
 
             state = .installing
 
-            let attachResult = try Self.runProcess(
+            let attachResult = try await Self.runProcess(
                 "/usr/bin/hdiutil",
                 arguments: ["attach", "-nobrowse", "-readonly", "-mountpoint", mountPoint.path, dmgPath.path]
             )
             guard attachResult.status == 0 else {
                 state = .error("Failed to mount update disk image.")
+                await cleanup(detachIfNeeded: false)
                 return
             }
             didMountDMG = true
 
             guard let sourceApp = Self.findAppBundle(in: mountPoint) else {
                 state = .error("Updated minfWM.app was not found inside the disk image.")
+                await cleanup(detachIfNeeded: didMountDMG)
                 return
             }
 
-            let copyResult = try Self.runProcess("/usr/bin/ditto", arguments: [sourceApp.path, stagedApp.path])
+            let copyResult = try await Self.runProcess("/usr/bin/ditto", arguments: [sourceApp.path, stagedApp.path])
             guard copyResult.status == 0 else {
                 state = .error("Failed to stage updated application.")
+                await cleanup(detachIfNeeded: didMountDMG)
                 return
             }
 
-            _ = Self.detachDMG(at: mountPoint)
+            _ = await Self.detachDMG(at: mountPoint)
             didMountDMG = false
 
             guard Self.validateBundleIdentifier(at: stagedApp, expected: Self.expectedBundleIdentifier) else {
                 state = .error("Update verification failed: unexpected bundle identifier.")
+                await cleanup(detachIfNeeded: false)
                 return
             }
 
-            let codesignResult = try Self.runProcess(
+            let codesignResult = try await Self.runProcess(
                 "/usr/bin/codesign",
                 arguments: ["--verify", "--deep", "--strict", stagedApp.path]
             )
             guard codesignResult.status == 0 else {
                 state = .error("Update code signature verification failed.")
+                await cleanup(detachIfNeeded: false)
                 return
             }
 
-            _ = try? Self.runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedApp.path])
+            _ = try? await Self.runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedApp.path])
 
             // Stop embedded minfwm service/daemon cleanly before swapping bundles.
             onBeforeInstall?()
-            Self.stopEmbeddedServiceProcesses()
+            await Self.stopEmbeddedServiceProcesses()
 
             let targetApp = bundle.bundleURL
             let helperScriptURL = workDir.appendingPathComponent("install.sh")
@@ -460,6 +468,7 @@ final class UpdateManager: ObservableObject {
             keepWorkDirForHelper = true
             NSApplication.shared.terminate(nil)
         } catch {
+            await cleanup(detachIfNeeded: didMountDMG)
             state = .error("Update installation failed: \(error.localizedDescription)")
         }
     }
@@ -718,28 +727,28 @@ final class UpdateManager: ObservableObject {
         return bundleID == expected
     }
 
-    private static func detachDMG(at mountPoint: URL) -> Bool {
-        if let result = try? runProcess("/usr/bin/hdiutil", arguments: ["detach", mountPoint.path]),
+    private nonisolated static func detachDMG(at mountPoint: URL) async -> Bool {
+        if let result = try? await runProcess("/usr/bin/hdiutil", arguments: ["detach", mountPoint.path]),
            result.status == 0 {
             return true
         }
-        if let forced = try? runProcess("/usr/bin/hdiutil", arguments: ["detach", mountPoint.path, "-force"]),
+        if let forced = try? await runProcess("/usr/bin/hdiutil", arguments: ["detach", mountPoint.path, "-force"]),
            forced.status == 0 {
             return true
         }
         return false
     }
 
-    private static func stopEmbeddedServiceProcesses() {
-        _ = try? runProcess("/usr/bin/pkill", arguments: ["-TERM", "-f", "minfwm (service|daemon)"])
+    private nonisolated static func stopEmbeddedServiceProcesses() async {
+        _ = try? await runProcess("/usr/bin/pkill", arguments: ["-TERM", "-f", "minfwm (service|daemon)"])
         for _ in 0..<20 {
-            let check = try? runProcess("/usr/bin/pgrep", arguments: ["-f", "minfwm (service|daemon)"])
+            let check = try? await runProcess("/usr/bin/pgrep", arguments: ["-f", "minfwm (service|daemon)"])
             if check?.status != 0 {
                 return
             }
-            Thread.sleep(forTimeInterval: 0.1)
+            try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        _ = try? runProcess("/usr/bin/pkill", arguments: ["-KILL", "-f", "minfwm (service|daemon)"])
+        _ = try? await runProcess("/usr/bin/pkill", arguments: ["-KILL", "-f", "minfwm (service|daemon)"])
     }
 
     private static func writeInstallScript(to url: URL) throws {
@@ -784,17 +793,22 @@ final class UpdateManager: ObservableObject {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
     }
 
-    private static func runProcess(_ executablePath: String, arguments: [String]) throws -> (status: Int32, output: String) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executablePath)
-        process.arguments = arguments
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        try process.run()
-        process.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let output = String(data: data, encoding: .utf8) ?? ""
-        return (process.terminationStatus, output)
+    private nonisolated static func runProcess(
+        _ executablePath: String,
+        arguments: [String]
+    ) async throws -> (status: Int32, output: String) {
+        try await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: executablePath)
+            process.arguments = arguments
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+            try process.run()
+            process.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let output = String(data: data, encoding: .utf8) ?? ""
+            return (process.terminationStatus, output)
+        }.value
     }
 }

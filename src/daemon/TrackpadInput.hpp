@@ -9,7 +9,7 @@ namespace minfwm {
 
 class TrackpadInput final {
 public:
-    using Handler = std::function<void(bool active, core::Point panDelta, float zoomDelta)>;
+    using Handler = std::function<void(bool active, core::Point panDelta, float zoomDelta, double timestamp)>;
 
     TrackpadInput();
     ~TrackpadInput();

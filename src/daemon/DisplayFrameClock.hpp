@@ -14,6 +14,9 @@ public:
     DisplayFrameClock& operator=(const DisplayFrameClock&) = delete;
     bool start(std::function<void(int64_t)> callback, std::function<void()> screenChanged = {});
     void stop();
+    void setPaused(bool paused);
+    void wake();
+    [[nodiscard]] bool isPaused() const;
 
 private:
     struct Impl;

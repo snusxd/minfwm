@@ -24,10 +24,12 @@ public:
     BackendResult suspend(ClientWindow& window, double now);
     BackendResult releaseToNative(ClientWindow& window, core::Rect physical, double now);
     BackendResult setPinnedLayer(ClientWindow& window, bool alwaysOnTop);
+    BackendResult restoreLayer(ClientWindow& window);
     BackendResult hide(ClientWindow& window, core::Rect physical, core::Rect displayBounds, double now,
                        std::optional<core::Point> parkingPosition = std::nullopt);
     BackendResult restore(ClientWindow& window, double now);
     void reassertLayer(ClientWindow& window);
+    void invalidatePresentation(ClientWindow& window);
     bool acceptNativeGeometry(ClientWindow& window, core::Rect physical, const core::DisplayState& state);
     bool acceptApplicationGeometry(ClientWindow& window, core::Rect physical,
                                    const core::DisplayState& state, bool transformed);
@@ -35,7 +37,6 @@ public:
 private:
     BackendResult move(ClientWindow& window, int x, int y);
     BackendResult setLayer(ClientWindow& window, int layer);
-    BackendResult restoreLayer(ClientWindow& window);
     BackendResult resetTransform(ClientWindow& window);
 
     WindowBackend& m_ax;

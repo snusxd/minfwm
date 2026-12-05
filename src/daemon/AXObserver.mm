@@ -92,6 +92,13 @@ bool AXObserver::start() {
                 m_pendingActivationPid.reset();
             }
         }];
+    m_spaceObserver = [center addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil
+        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification*) {
+            if (!m_started) return;
+            m_refreshPending = true;
+            m_nextReconcileTime = 0;
+            WindowManager::instance().activeSpaceChanged();
+        }];
 
     m_launchObserver = [center addObserverForName:NSWorkspaceDidLaunchApplicationNotification
                                            object:nil
@@ -131,12 +138,13 @@ bool AXObserver::start() {
 void AXObserver::stop() {
     m_started = false;
     m_registrationSucceeded = false;
-    for (id observer : {m_hideObserver, m_unhideObserver, m_activateObserver}) {
+    for (id observer : {m_hideObserver, m_unhideObserver, m_activateObserver, m_spaceObserver}) {
         if (observer) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:observer];
     }
     m_hideObserver = nil;
     m_unhideObserver = nil;
     m_activateObserver = nil;
+    m_spaceObserver = nil;
     m_sessionIds.reset();
     m_nextReconcileTime = 0;
     m_nextAXRefreshTime = 0;
@@ -171,6 +179,7 @@ bool AXObserver::observeApplication(NSRunningApplication* app) {
 
     CFRef<AXUIElementRef> appElem = CFRef<AXUIElementRef>::adopt(AXUIElementCreateApplication(pid));
     if (!appElem) return false;
+    (void)AXUIElementSetMessagingTimeout(appElem.get(), 0.1f);
 
     AXObserverRef observerRaw = nullptr;
     if (AXObserverCreate(pid, axCallback, &observerRaw) != kAXErrorSuccess || !observerRaw) {
@@ -198,7 +207,8 @@ bool AXObserver::observeApplication(NSRunningApplication* app) {
     return refreshWindows(entry->second, false) && !registrationFailed;
 }
 
-bool AXObserver::refreshWindows(AppObserver& app, bool centerNewWindows) {
+bool AXObserver::refreshWindows(AppObserver& app, bool centerNewWindows,
+                                const std::unordered_set<uint32_t>* liveSessionIds) {
     CFRef<CFTypeRef> windowValue;
     if (AXUIElementCopyAttributeValue(app.element.get(), kAXWindowsAttribute, windowValue.put()) != kAXErrorSuccess ||
         !windowValue || CFGetTypeID(windowValue.get()) != CFArrayGetTypeID()) return false;
@@ -213,8 +223,9 @@ bool AXObserver::refreshWindows(AppObserver& app, bool centerNewWindows) {
     pid_t pid = 0;
     if (AXUIElementGetPid(app.element.get(), &pid) != kAXErrorSuccess || pid <= 0) return false;
     auto& wm = WindowManager::instance();
-    wm.reconcileApplicationWindows(pid, liveWindows);
+    wm.reconcileApplicationWindows(pid, liveWindows, liveSessionIds);
     std::erase_if(app.windows, [&](const auto& window) {
+        if (wm.findWindow(window.get())) return false;
         return std::none_of(liveWindows.begin(), liveWindows.end(), [&](AXUIElementRef live) {
             return CFEqual(window.get(), live);
         });
@@ -230,23 +241,27 @@ void AXObserver::reconcileWindows() {
     if (!m_started) return;
     const double now = CACurrentMediaTime();
     if (now < m_nextReconcileTime) return;
+    auto& wm = WindowManager::instance();
+    if (wm.isPanning() || wm.overviewActive() || wm.nativeInteractionPending() || wm.isAnimating()) {
+        return;
+    }
     m_nextReconcileTime = now + 0.5;
     const auto session = readSessionWindowIds();
     if (session && (!m_sessionIds || *m_sessionIds != *session)) {
         m_refreshPending = true;
         m_sessionIds = session;
     }
-    auto& wm = WindowManager::instance();
     // Retained-but-closed windows need AX enumeration even if no WID was
     // destroyed. Defer these cross-process reads during camera gestures.
-    if ((!m_refreshPending && now < m_nextAXRefreshTime) || wm.isPanning() ||
-        wm.overviewActive() || wm.nativeInteractionPending()) return;
+    if (!m_refreshPending && now < m_nextAXRefreshTime) return;
     m_refreshPending = false;
     m_nextAXRefreshTime = now + 2;
-    for (auto& [pid, app] : m_appObservers) (void)refreshWindows(app, false);
+    const std::unordered_set<uint32_t>* liveIds = m_sessionIds ? &*m_sessionIds : nullptr;
+    for (auto& [pid, app] : m_appObservers) (void)refreshWindows(app, false, liveIds);
     if (m_pendingActivationPid && focusActivatedApplication(*m_pendingActivationPid)) {
         m_pendingActivationPid.reset();
     }
+    wm.refreshWindowSpaceState();
     wm.updateWindows();
 }
 

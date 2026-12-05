@@ -117,13 +117,63 @@ bool matchesKeyShortcut(int64_t keycode, CGEventFlags eventFlags,
 bool isDesktopWallpaperAtPoint(CGPoint location) {
     auto windows = minfwm::CFRef<CFArrayRef>::adopt(
         CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
-    if (!windows) return false;
+    if (!minfwm::isDesktopWallpaperWindowList(
+            windows.get(), location, getpid(), CGWindowLevelForKey(kCGDesktopIconWindowLevelKey))) {
+        return false;
+    }
 
-    const pid_t selfPid = getpid();
-    const int desktopIconLayer = CGWindowLevelForKey(kCGDesktopIconWindowLevelKey);
-    const CFIndex count = CFArrayGetCount(windows.get());
+    auto systemWide = minfwm::CFRef<AXUIElementRef>::adopt(AXUIElementCreateSystemWide());
+    if (!systemWide) return false;
+
+    minfwm::CFRef<AXUIElementRef> element;
+    if (AXUIElementCopyElementAtPosition(systemWide.get(),
+                                         static_cast<float>(location.x),
+                                         static_cast<float>(location.y),
+                                         element.put()) != kAXErrorSuccess || !element) {
+        return false;
+    }
+
+    minfwm::CFRef<CFTypeRef> role;
+    if (AXUIElementCopyAttributeValue(element.get(), kAXRoleAttribute, role.put()) != kAXErrorSuccess ||
+        !role || CFGetTypeID(role.get()) != CFStringGetTypeID()) {
+        return false;
+    }
+    const auto roleStr = static_cast<CFStringRef>(role.get());
+    minfwm::CFRef<CFTypeRef> subrole;
+    CFStringRef subroleStr = nullptr;
+    if (CFStringCompare(roleStr, CFSTR("AXGroup"), 0) == kCFCompareEqualTo &&
+        AXUIElementCopyAttributeValue(element.get(), kAXSubroleAttribute, subrole.put()) == kAXErrorSuccess &&
+        subrole && CFGetTypeID(subrole.get()) == CFStringGetTypeID()) {
+        subroleStr = static_cast<CFStringRef>(subrole.get());
+    }
+    return minfwm::isDesktopWallpaperAXRole(roleStr, subroleStr);
+}
+
+bool setCursorHidingInBackground(bool enabled) {
+    using ConnectionId = int32_t;
+    using MainConnectionIdFunction = ConnectionId (*)();
+    using SetConnectionPropertyFunction = int32_t (*)(ConnectionId, ConnectionId, CFStringRef, CFTypeRef);
+
+    static auto mainConnection = reinterpret_cast<MainConnectionIdFunction>(
+        dlsym(RTLD_DEFAULT, "CGSMainConnectionID"));
+    static auto setProperty = reinterpret_cast<SetConnectionPropertyFunction>(
+        dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty"));
+    if (!mainConnection || !setProperty) return false;
+
+    const ConnectionId connection = mainConnection();
+    return setProperty(connection, connection, CFSTR("SetsCursorInBackground"),
+                       enabled ? kCFBooleanTrue : kCFBooleanFalse) == 0;
+}
+
+} // namespace
+
+namespace minfwm {
+
+bool isDesktopWallpaperWindowList(CFArrayRef windows, CGPoint location, pid_t selfPid, int desktopIconLayer) {
+    if (!windows) return false;
+    const CFIndex count = CFArrayGetCount(windows);
     for (CFIndex i = 0; i < count; ++i) {
-        const auto info = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(windows.get(), i));
+        const auto info = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(windows, i));
         if (!info || CFGetTypeID(info) != CFDictionaryGetTypeID()) continue;
 
         int64_t ownerPid = 0;
@@ -155,47 +205,19 @@ bool isDesktopWallpaperAtPoint(CGPoint location) {
             return false;
         }
     }
-
-    auto systemWide = minfwm::CFRef<AXUIElementRef>::adopt(AXUIElementCreateSystemWide());
-    if (!systemWide) return false;
-
-    minfwm::CFRef<AXUIElementRef> element;
-    if (AXUIElementCopyElementAtPosition(systemWide.get(),
-                                         static_cast<float>(location.x),
-                                         static_cast<float>(location.y),
-                                         element.put()) != kAXErrorSuccess || !element) {
-        return false;
-    }
-
-    minfwm::CFRef<CFTypeRef> role;
-    if (AXUIElementCopyAttributeValue(element.get(), kAXRoleAttribute, role.put()) != kAXErrorSuccess ||
-        !role || CFGetTypeID(role.get()) != CFStringGetTypeID()) {
-        return false;
-    }
-    const auto roleStr = static_cast<CFStringRef>(role.get());
-    return CFStringCompare(roleStr, CFSTR("AXScrollArea"), 0) == kCFCompareEqualTo ||
-           CFStringCompare(roleStr, CFSTR("AXWindow"), 0) == kCFCompareEqualTo ||
-           CFStringCompare(roleStr, CFSTR("AXApplication"), 0) == kCFCompareEqualTo;
+    return true;
 }
 
-bool setCursorHidingInBackground(bool enabled) {
-    using ConnectionId = int32_t;
-    using MainConnectionIdFunction = ConnectionId (*)();
-    using SetConnectionPropertyFunction = int32_t (*)(ConnectionId, ConnectionId, CFStringRef, CFTypeRef);
-
-    auto mainConnection = reinterpret_cast<MainConnectionIdFunction>(dlsym(RTLD_DEFAULT, "CGSMainConnectionID"));
-    auto setProperty = reinterpret_cast<SetConnectionPropertyFunction>(
-        dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty"));
-    if (!mainConnection || !setProperty) return false;
-
-    const ConnectionId connection = mainConnection();
-    return setProperty(connection, connection, CFSTR("SetsCursorInBackground"),
-                       enabled ? kCFBooleanTrue : kCFBooleanFalse) == 0;
+bool isDesktopWallpaperAXRole(CFStringRef role, CFStringRef subrole) {
+    if (!role) return false;
+    if (CFStringCompare(role, CFSTR("AXGroup"), 0) == kCFCompareEqualTo) {
+        return subrole != nullptr &&
+               CFStringCompare(subrole, CFSTR("AXDesktop"), 0) == kCFCompareEqualTo;
+    }
+    return CFStringCompare(role, CFSTR("AXScrollArea"), 0) == kCFCompareEqualTo ||
+           CFStringCompare(role, CFSTR("AXWindow"), 0) == kCFCompareEqualTo ||
+           CFStringCompare(role, CFSTR("AXApplication"), 0) == kCFCompareEqualTo;
 }
-
-} // namespace
-
-namespace minfwm {
 
 InputInterceptor::InputInterceptor() : m_eventTap(NULL), m_runLoopSource(NULL) {}
 
@@ -259,20 +281,25 @@ bool InputInterceptor::start() {
     }
     if (!m_scrollEventTap) std::cerr << "InputInterceptor: scroll interception unavailable" << std::endl;
 
+    m_cursorAlive = std::make_shared<std::atomic_bool>(true);
+    m_cursorUpdatePending.store(false, std::memory_order_release);
     m_trackpadCallbackEnabled = std::make_shared<std::atomic_bool>(true);
     const auto callbackEnabled = m_trackpadCallbackEnabled;
-    m_trackpadInput.start([this, callbackEnabled](bool active, core::Point delta, float zoomDelta) {
+    m_trackpadInput.start([this, callbackEnabled](bool active, core::Point delta, float zoomDelta, double timestamp) {
+        if (!callbackEnabled->load(std::memory_order_acquire)) return;
         m_trackpadTouchActive.store(active, std::memory_order_release);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!callbackEnabled->load(std::memory_order_acquire)) return;
-            handleTrackpadPan(active, delta, zoomDelta);
-        });
+        handleTrackpadPan(active, delta, zoomDelta, timestamp);
     });
     return true;
 }
 
 void InputInterceptor::stop() {
     WindowManager::instance().endNativeInteraction();
+    if (m_cursorAlive) {
+        m_cursorAlive->store(false, std::memory_order_release);
+        m_cursorAlive.reset();
+    }
+    m_cursorUpdatePending.store(false, std::memory_order_release);
     if (m_trackpadCallbackEnabled) {
         m_trackpadCallbackEnabled->store(false, std::memory_order_release);
         m_trackpadCallbackEnabled.reset();
@@ -299,7 +326,7 @@ void InputInterceptor::stop() {
     m_activePanModifiers.clear();
     m_panIsDesktopDrag = false;
     m_pendingDesktopDownEvent.reset();
-    updateCursor(false, false, CGPointZero);
+    applyCursorUpdate(false, false, CGPointZero);
     if (m_cursorOverlay) {
         [m_cursorOverlay close];
         [m_cursorOverlay release];
@@ -328,8 +355,9 @@ void InputInterceptor::stop() {
     }
 }
 
-void InputInterceptor::handleTrackpadPan(bool active, core::Point delta, float zoomDelta) {
+void InputInterceptor::handleTrackpadPan(bool active, core::Point delta, float zoomDelta, double timestamp) {
     auto& wm = WindowManager::instance();
+    const double eventTime = (timestamp > 0.0 && std::isfinite(timestamp)) ? timestamp : CACurrentMediaTime();
     if (!active) {
         if (m_trackpadDragEverywhereActive) {
             wm.endDragEverywhere(m_trackpadDragPointer);
@@ -343,8 +371,7 @@ void InputInterceptor::handleTrackpadPan(bool active, core::Point delta, float z
         }
         if (!m_trackpadGestureActive) return;
         m_trackpadGestureActive = false;
-        const double now = CACurrentMediaTime();
-        const double idle = std::max(0.0, now - m_trackpadLastMovementTime);
+        const double idle = std::max(0.0, eventTime - m_trackpadLastMovementTime);
         constexpr double kDeceleration = 5.0;
         const float idleDecay = static_cast<float>(std::exp(-kDeceleration * idle));
         m_trackpadPanVelocity.x *= idleDecay;
@@ -353,7 +380,7 @@ void InputInterceptor::handleTrackpadPan(bool active, core::Point delta, float z
             finishTrackpadPan();
             return;
         }
-        m_trackpadMomentumLastTick = now;
+        m_trackpadMomentumLastTick = CACurrentMediaTime();
         m_trackpadMomentumTimer = [[NSTimer timerWithTimeInterval:1.0 / 60.0 repeats:YES block:^(NSTimer*) {
             advanceTrackpadMomentum();
         }] retain];
@@ -384,7 +411,7 @@ void InputInterceptor::handleTrackpadPan(bool active, core::Point delta, float z
     if (startingGesture && m_trackpadMomentumTimer) finishTrackpadPan(false);
 
     if (startingGesture) {
-        const ConfigSnapshot config = ConfigManager::instance().snapshot();
+        const ConfigSnapshot& config = ConfigManager::instance().current();
         const CGEventFlags currentFlags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
         if (matchesAnyModifierChord(currentFlags, config.dragEverywhereModifiers, config.superModifiers)) {
             CGEventRef pointerEvent = CGEventCreate(nullptr);
@@ -399,7 +426,7 @@ void InputInterceptor::handleTrackpadPan(bool active, core::Point delta, float z
 
     if (m_trackpadDragEverywhereActive) {
         const CGEventFlags currentFlags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
-        const ConfigSnapshot config = ConfigManager::instance().snapshot();
+        const ConfigSnapshot& config = ConfigManager::instance().current();
         if (matchesAnyModifierChord(currentFlags, config.dragEverywhereModifiers, config.superModifiers)) {
             m_trackpadDragPointer.x += delta.x;
             m_trackpadDragPointer.y += delta.y;
@@ -417,8 +444,8 @@ void InputInterceptor::handleTrackpadPan(bool active, core::Point delta, float z
         m_trackpadPanDisplayId.reset();
         m_trackpadPanVelocity = {};
         m_trackpadGestureActive = true;
-        m_trackpadLastEventTime = CACurrentMediaTime();
-        m_trackpadLastMovementTime = m_trackpadLastEventTime;
+        m_trackpadLastEventTime = eventTime;
+        m_trackpadLastMovementTime = eventTime;
     }
 
     if (!m_trackpadPanDisplayId) {
@@ -431,9 +458,8 @@ void InputInterceptor::handleTrackpadPan(bool active, core::Point delta, float z
         wm.setPanning(true);
     }
 
-    const double now = CACurrentMediaTime();
-    const double elapsed = now - m_trackpadLastEventTime;
-    m_trackpadLastEventTime = now;
+    const double elapsed = eventTime - m_trackpadLastEventTime;
+    m_trackpadLastEventTime = eventTime;
     if (delta.x == 0.0f && delta.y == 0.0f) return;
     if (elapsed > 0.001 && elapsed < 0.1) {
         const float instantX = static_cast<float>(delta.x / elapsed);
@@ -441,7 +467,7 @@ void InputInterceptor::handleTrackpadPan(bool active, core::Point delta, float z
         m_trackpadPanVelocity.x = instantX * 0.35f + m_trackpadPanVelocity.x * 0.65f;
         m_trackpadPanVelocity.y = instantY * 0.35f + m_trackpadPanVelocity.y * 0.65f;
     }
-    m_trackpadLastMovementTime = now;
+    m_trackpadLastMovementTime = eventTime;
     applyTrackpadPanDelta(delta);
 }
 
@@ -450,7 +476,7 @@ void InputInterceptor::applyTrackpadPanDelta(core::Point delta) {
     auto& wm = WindowManager::instance();
     if (wm.overviewReturning()) return;
     if (Display* display = wm.displayById(*m_trackpadPanDisplayId)) {
-        const ConfigSnapshot config = ConfigManager::instance().snapshot();
+        const ConfigSnapshot& config = ConfigManager::instance().current();
         const float deltaX = config.trackpadInvertX ? -delta.x : delta.x;
         const float deltaY = config.trackpadInvertY ? -delta.y : delta.y;
         wm.panCamera(*display, {deltaX * config.trackpadMovementMultiplier / display->state().scale(),
@@ -491,6 +517,19 @@ void InputInterceptor::finishTrackpadPan(bool snap) {
 }
 
 void InputInterceptor::updateCursor(bool superHeld, bool dragging, CGPoint pointer) {
+    m_pendingCursorSuperHeld = superHeld;
+    m_pendingCursorDragging = dragging;
+    m_pendingCursorPointer = pointer;
+    const auto cursorAlive = m_cursorAlive;
+    if (!cursorAlive || m_cursorUpdatePending.exchange(true, std::memory_order_acq_rel)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!cursorAlive->load(std::memory_order_acquire)) return;
+        m_cursorUpdatePending.store(false, std::memory_order_release);
+        applyCursorUpdate(m_pendingCursorSuperHeld, m_pendingCursorDragging, m_pendingCursorPointer);
+    });
+}
+
+void InputInterceptor::applyCursorUpdate(bool superHeld, bool dragging, CGPoint pointer) {
     const bool ignoredDisplay = superHeld && WindowManager::instance().isIgnoredDisplayAtPoint(
         {static_cast<float>(pointer.x), static_cast<float>(pointer.y)});
     if (!superHeld || ignoredDisplay) {
@@ -644,7 +683,7 @@ CGEventRef InputInterceptor::eventTapCallback(CGEventTapProxy proxy, CGEventType
     }
 
     auto& wm = WindowManager::instance();
-    const ConfigSnapshot config = ConfigManager::instance().snapshot();
+    const ConfigSnapshot& config = ConfigManager::instance().current();
     const bool rewindOnFocus = config.rewindOnFocus;
     const bool mouseDown = type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown;
     const bool mouseUp = type == kCGEventLeftMouseUp || type == kCGEventRightMouseUp || type == kCGEventOtherMouseUp;
@@ -783,6 +822,7 @@ CGEventRef InputInterceptor::eventTapCallback(CGEventTapProxy proxy, CGEventType
         } else if (mouseButton == 0 && config.dragDesktopToPan && !wm.overviewActive() &&
                    (currentFlags & kModifierMask) == 0 &&
                    !wm.isIgnoredDisplayAtPoint(pointer) &&
+                   !wm.isPointInManagedWindowHalo(pointer) &&
                    isDesktopWallpaperAtPoint(location)) {
             interceptor->m_pendingDesktopDownEvent = CFRef<CGEventRef>::adopt(CGEventCreateCopy(event));
             interceptor->m_pendingDesktopDragOrigin = location;
@@ -883,7 +923,7 @@ CGEventRef InputInterceptor::eventTapCallback(CGEventTapProxy proxy, CGEventType
             }
         } else if (type == kCGEventLeftMouseDragged) {
             if (consumed) wm.flushNativeInteractionForPan();
-            else wm.noteNativeDrag(pointer);
+            else if (wm.noteNativeDrag(pointer)) consumed = true;
         } else if (type == kCGEventLeftMouseUp && !consumed) {
             wm.endNativeInteraction(pointer);
         }
@@ -899,7 +939,7 @@ CGEventRef InputInterceptor::eventTapCallback(CGEventTapProxy proxy, CGEventType
         wm.beginNativeInteraction(pointer,
             target > 0 && target <= std::numeric_limits<uint32_t>::max() ? static_cast<uint32_t>(target) : 0);
     } else if (type == kCGEventLeftMouseDragged) {
-        wm.noteNativeDrag(pointer);
+        if (wm.noteNativeDrag(pointer)) return nullptr;
     } else if (type == kCGEventLeftMouseUp) {
         wm.endNativeInteraction(pointer);
     }

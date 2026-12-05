@@ -6,6 +6,8 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include "Camera.hpp"
 #include "WindowPool.hpp"
 #include "../core/DisplayState.hpp"
@@ -67,6 +69,8 @@ public:
 
     bool initialize(bool allowAdministratorLoad = true);
     void refreshDisplays();
+    void activeSpaceChanged();
+    void refreshWindowSpaceState();
     void shutdown();
     bool saveLayoutSnapshot(std::string& error);
     void finishLayoutRestore();
@@ -95,9 +99,10 @@ public:
     void centerCameraOnWindow(AXUIElementRef element);
     void syncPhysicalToVirtual(AXUIElementRef element);
     void beginNativeInteraction(core::Point pointer, uint32_t eventWindow = 0);
-    void noteNativeDrag(core::Point pointer);
+    bool noteNativeDrag(core::Point pointer);
     void endNativeInteraction(std::optional<core::Point> pointer = std::nullopt);
     void flushNativeInteractionForPan();
+    bool isPointInManagedWindowHalo(core::Point pointer) const;
     bool beginDragEverywhere(core::Point pointer);
     void dragWindowTo(core::Point pointer);
     bool endDragEverywhere(core::Point pointer);
@@ -113,11 +118,17 @@ public:
     void removeWindow(AXUIElementRef element);
     void removeWindowsForPid(pid_t pid);
     void setApplicationState(pid_t pid, std::string name, bool hidden);
-    void reconcileApplicationWindows(pid_t pid, const std::vector<AXUIElementRef>& liveWindows);
+    void reconcileApplicationWindows(pid_t pid, const std::vector<AXUIElementRef>& liveWindows,
+                                     const std::unordered_set<uint32_t>* liveSessionIds = nullptr);
 
     bool isPanning() const { return m_isPanning; }
     bool nativeInteractionPending() const { return m_nativePointerHeld || m_nativeCommitPending; }
-    void setPanning(bool panning) { m_isPanning = panning; }
+    void setPanning(bool panning) { m_isPanning = panning; requestFrame(); }
+    using FrameWakeCallback = std::function<void()>;
+    void setFrameWakeCallback(FrameWakeCallback callback) { m_frameWakeCallback = std::move(callback); }
+    void requestFrame();
+    [[nodiscard]] bool needsFrame() const;
+    [[nodiscard]] bool isAnimating() const;
 
 private:
     friend struct WindowInteractionTestAccess;
@@ -161,6 +172,9 @@ private:
         core::Point currentPointer;
         core::Point camera;
         bool dragged = false;
+        bool nativeOwned = false;
+        bool nativeMoved = false;
+        bool interceptedDrag = false;
         std::optional<double> completeAt;
         bool observationValid = false;
     };
@@ -200,6 +214,7 @@ private:
     std::map<pid_t, std::string> m_applicationNames;
     std::set<pid_t> m_hiddenApplications;
     std::optional<std::unordered_set<uint32_t>> m_onscreenWindows;
+    std::unordered_set<uint64_t> m_activeSpaces;
     std::map<int64_t, std::vector<uint32_t>> m_overviewWindowOrders;
     std::vector<uint32_t> m_sessionWindowOrder;
     OverviewPreview m_overviewPreviews;
@@ -220,6 +235,14 @@ private:
     AXBackend m_axBackend;
     YabaiSABackend m_yabaiBackend;
     WindowRenderer m_renderer{m_axBackend, m_yabaiBackend};
+    FrameWakeCallback m_frameWakeCallback;
+    int m_frameDirtyCount = 0;
+    std::unordered_set<int64_t> m_cameraAnimatingDisplays;
+    std::unordered_set<int64_t> m_zoomAnimatingDisplays;
+    std::unordered_map<int64_t, float> m_lastDisplayScales;
+    std::unordered_set<int64_t> m_ignoredDisplayIds;
+    std::unordered_set<int64_t> m_connectedDisplayIds;
+    std::vector<core::Rect> m_ignoredDisplayBounds;
 };
 
 } // namespace minfwm

@@ -27,6 +27,7 @@ struct DisplayFrameClock::Impl {
     id screenObserver = nil;
     std::function<void(int64_t)> callback;
     std::function<void()> screenChanged;
+    bool paused = false;
 };
 
 DisplayFrameClock::DisplayFrameClock() : m_impl(std::make_unique<Impl>()) {}
@@ -36,6 +37,7 @@ bool DisplayFrameClock::start(std::function<void(int64_t)> callback, std::functi
     stop();
     m_impl->callback = std::move(callback);
     m_impl->screenChanged = std::move(screenChanged);
+    m_impl->paused = false;
     for (NSScreen* screen in NSScreen.screens) {
         NSNumber* number = screen.deviceDescription[@"NSScreenNumber"];
         if (!number) continue;
@@ -74,6 +76,23 @@ void DisplayFrameClock::stop() {
     m_impl->entries.clear();
     m_impl->callback = {};
     m_impl->screenChanged = {};
+    m_impl->paused = false;
+}
+
+void DisplayFrameClock::setPaused(bool paused) {
+    if (!m_impl || m_impl->paused == paused) return;
+    m_impl->paused = paused;
+    for (const auto& entry : m_impl->entries) {
+        entry.link.paused = paused ? YES : NO;
+    }
+}
+
+void DisplayFrameClock::wake() {
+    setPaused(false);
+}
+
+bool DisplayFrameClock::isPaused() const {
+    return m_impl && m_impl->paused;
 }
 
 }

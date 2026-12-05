@@ -18,6 +18,9 @@
 
 namespace minfwm {
 
+bool isDesktopWallpaperWindowList(CFArrayRef windows, CGPoint location, pid_t selfPid, int desktopIconLayer);
+bool isDesktopWallpaperAXRole(CFStringRef role, CFStringRef subrole);
+
 class InputInterceptor {
 public:
     InputInterceptor();
@@ -31,7 +34,8 @@ private:
     static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void* refcon);
     static CGEventRef scrollTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void* refcon);
     void updateCursor(bool superHeld, bool dragging, CGPoint pointer);
-    void handleTrackpadPan(bool active, core::Point delta, float zoomDelta);
+    void applyCursorUpdate(bool superHeld, bool dragging, CGPoint pointer);
+    void handleTrackpadPan(bool active, core::Point delta, float zoomDelta, double timestamp);
     void applyTrackpadPanDelta(core::Point delta);
     void advanceTrackpadMomentum();
     void finishTrackpadPan(bool snap = true);
@@ -68,6 +72,11 @@ private:
     bool m_dragEverywhereActive = false;
     NSPanel* m_cursorOverlay = nil;
     NSImageView* m_cursorImageView = nil;
+    std::shared_ptr<std::atomic_bool> m_cursorAlive;
+    std::atomic_bool m_cursorUpdatePending{false};
+    bool m_pendingCursorSuperHeld = false;
+    bool m_pendingCursorDragging = false;
+    CGPoint m_pendingCursorPointer{};
     bool m_backgroundCursorHidingEnabled = false;
     bool m_systemCursorHidden = false;
     bool m_cursorUnavailableForHold = false;

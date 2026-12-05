@@ -68,6 +68,84 @@ std::optional<std::vector<uint32_t>> readFrontToBackWindowOrder() {
     return order;
 }
 
+bool isWindowFullScreen(AXUIElementRef element) {
+    if (!element) return false;
+    CFRef<CFTypeRef> value;
+    if (AXUIElementCopyAttributeValue(element, CFSTR("AXFullScreen"), value.put()) != kAXErrorSuccess ||
+        !value || CFGetTypeID(value.get()) != CFBooleanGetTypeID()) {
+        return false;
+    }
+    return CFBooleanGetValue(static_cast<CFBooleanRef>(value.get()));
+}
+
+std::unordered_set<uint64_t> readActiveSpaceIds() {
+    std::unordered_set<uint64_t> active;
+    static void* sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+    static auto connection = sky ? reinterpret_cast<int (*)()>(dlsym(sky, "SLSMainConnectionID")) : nullptr;
+    static auto copyManagedDisplaySpaces = sky
+        ? reinterpret_cast<CFArrayRef (*)(int)>(dlsym(sky, "SLSCopyManagedDisplaySpaces"))
+        : nullptr;
+    static auto getActiveSpace = sky ? reinterpret_cast<uint64_t (*)(int)>(dlsym(sky, "SLSGetActiveSpace")) : nullptr;
+    if (!connection) return active;
+    const int cid = connection();
+    if (copyManagedDisplaySpaces) {
+        auto displays = CFRef<CFArrayRef>::adopt(copyManagedDisplaySpaces(cid));
+        if (displays && CFGetTypeID(displays.get()) == CFArrayGetTypeID()) {
+            for (CFIndex i = 0; i < CFArrayGetCount(displays.get()); ++i) {
+                const auto displayDict = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(displays.get(), i));
+                if (!displayDict || CFGetTypeID(displayDict) != CFDictionaryGetTypeID()) continue;
+                const auto current = static_cast<CFDictionaryRef>(
+                    CFDictionaryGetValue(displayDict, CFSTR("Current Space")));
+                if (!current || CFGetTypeID(current) != CFDictionaryGetTypeID()) continue;
+                const auto spaceIdNum = static_cast<CFNumberRef>(
+                    CFDictionaryGetValue(current, CFSTR("ManagedSpaceID")));
+                uint64_t spaceId = 0;
+                if (spaceIdNum && CFGetTypeID(spaceIdNum) == CFNumberGetTypeID() &&
+                    CFNumberGetValue(spaceIdNum, kCFNumberSInt64Type, &spaceId) && spaceId != 0) {
+                    active.insert(spaceId);
+                }
+            }
+        }
+    }
+    if (active.empty() && getActiveSpace) {
+        const uint64_t spaceId = getActiveSpace(cid);
+        if (spaceId != 0) active.insert(spaceId);
+    }
+    return active;
+}
+
+bool isWindowOnActiveSpace(uint32_t wid, const std::unordered_set<uint64_t>& activeSpaces) {
+    if (!wid || activeSpaces.empty()) return true;
+    static void* sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+    static auto connection = sky ? reinterpret_cast<int (*)()>(dlsym(sky, "SLSMainConnectionID")) : nullptr;
+    static auto copySpacesForWindows = sky
+        ? reinterpret_cast<CFArrayRef (*)(int, int, CFArrayRef)>(dlsym(sky, "SLSCopySpacesForWindows"))
+        : nullptr;
+    if (!connection || !copySpacesForWindows) return true;
+    const int32_t rawWid = static_cast<int32_t>(wid);
+    auto widNum = CFRef<CFNumberRef>::adopt(CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &rawWid));
+    if (!widNum) return true;
+    const void* values[] = {widNum.get()};
+    auto windowList = CFRef<CFArrayRef>::adopt(
+        CFArrayCreate(kCFAllocatorDefault, values, 1, &kCFTypeArrayCallBacks));
+    if (!windowList) return true;
+    constexpr int kAllSpacesSelector = 0x7;
+    auto spaces = CFRef<CFArrayRef>::adopt(copySpacesForWindows(connection(), kAllSpacesSelector, windowList.get()));
+    if (!spaces || CFGetTypeID(spaces.get()) != CFArrayGetTypeID() || CFArrayGetCount(spaces.get()) == 0) {
+        return true;
+    }
+    for (CFIndex i = 0; i < CFArrayGetCount(spaces.get()); ++i) {
+        const auto spaceNum = static_cast<CFNumberRef>(CFArrayGetValueAtIndex(spaces.get(), i));
+        uint64_t spaceId = 0;
+        if (spaceNum && CFGetTypeID(spaceNum) == CFNumberGetTypeID() &&
+            CFNumberGetValue(spaceNum, kCFNumberSInt64Type, &spaceId) &&
+            activeSpaces.contains(spaceId)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::optional<NativeWindowPresentation> readNativeWindowPresentation(uint32_t wid) {
     // Selected-window native observations and optional SA recovery; no AX calls.
     static void* sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
@@ -79,6 +157,19 @@ std::optional<NativeWindowPresentation> readNativeWindowPresentation(uint32_t wi
         bounds(connection(), wid, &result.frame) != kCGErrorSuccess ||
         transform(connection(), wid, &result.transform) != kCGErrorSuccess) return {};
     return result;
+}
+
+bool isNativeIdentityPresentation(const NativeWindowPresentation& presentation) {
+    const CGRect frame = presentation.frame;
+    const CGAffineTransform t = presentation.transform;
+    if (!std::isfinite(frame.origin.x) || !std::isfinite(frame.origin.y) ||
+        !std::isfinite(t.a) || !std::isfinite(t.b) || !std::isfinite(t.c) ||
+        !std::isfinite(t.d) || !std::isfinite(t.tx) || !std::isfinite(t.ty)) {
+        return false;
+    }
+    return std::abs(t.a - 1.0) <= 0.001 && std::abs(t.d - 1.0) <= 0.001 &&
+        std::abs(t.b) <= 0.001 && std::abs(t.c) <= 0.001 &&
+        std::abs(t.tx + frame.origin.x) <= 0.5 && std::abs(t.ty + frame.origin.y) <= 0.5;
 }
 
 bool nativePresentationMatches(const NativeWindowPresentation& presentation, core::Rect physical, float scale) {

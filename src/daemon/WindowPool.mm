@@ -1,4 +1,5 @@
 #include "WindowPool.hpp"
+#include "../core/WindowSpacePolicy.hpp"
 #import <AppKit/AppKit.h>
 #include <algorithm>
 #include <cmath>
@@ -216,14 +217,22 @@ std::vector<std::shared_ptr<ClientWindow>> WindowPool::removeMissingWindows(cons
     return removed;
 }
 
-std::vector<std::shared_ptr<ClientWindow>> WindowPool::removeUnlistedWindows(pid_t pid, const std::vector<AXUIElementRef>& liveWindows) {
+std::vector<std::shared_ptr<ClientWindow>> WindowPool::removeUnlistedWindows(
+    pid_t pid, const std::vector<AXUIElementRef>& liveWindows,
+    const std::unordered_set<uint32_t>* liveSessionIds) {
     std::vector<std::shared_ptr<ClientWindow>> removed;
     if (pid <= 0) return removed;
     for (const auto& window : m_windows) {
         if (window->pid() != pid) continue;
         const bool listed = std::any_of(liveWindows.begin(), liveWindows.end(),
             [&](AXUIElementRef ref) { return ref && CFEqual(window->ref(), ref); });
-        if (!listed) removed.push_back(window);
+        if (!listed) {
+            if (liveSessionIds &&
+                core::shouldKeepUnlistedWindow(window->wid(), true, liveSessionIds->contains(window->wid()))) {
+                continue;
+            }
+            removed.push_back(window);
+        }
     }
     for (const auto& window : removed) removeWindow(window->ref());
     return removed;

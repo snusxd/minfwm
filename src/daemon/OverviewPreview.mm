@@ -198,6 +198,7 @@ class LayerPresenter final : public OverviewPreview::Presenter {
         core::Rect bounds;
         std::unordered_map<uint32_t, PreviewLayer> images;
         std::unordered_set<uint32_t> seen;
+        bool transactionOpen = false;
     };
     std::unordered_map<int64_t, Canvas> m_canvases;
     static bool sameRect(core::Rect lhs, core::Rect rhs) {
@@ -230,19 +231,33 @@ public:
             canvas.layer.masksToBounds = YES;
         }
         if (created || !sameRect(canvas.bounds, bounds)) {
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
+            if (!canvas.transactionOpen) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                canvas.transactionOpen = true;
+            }
             const CGFloat primaryHeight = CGDisplayBounds(CGMainDisplayID()).size.height;
             [canvas.panel setFrame:NSMakeRect(bounds.x, primaryHeight - bounds.y - bounds.h, bounds.w, bounds.h)
                           display:NO];
             // Existing image frames are relative to bounds; force them to update after display movement.
             for (auto& [wid, image] : canvas.images) image.physical = {};
             canvas.bounds = bounds;
-            [CATransaction commit];
         }
         canvas.seen.clear();
         if (created) [canvas.panel orderFront:nil];
-        return canvas.layer != nil;
+        if (canvas.layer == nil) {
+            if (canvas.transactionOpen) {
+                [CATransaction commit];
+                canvas.transactionOpen = false;
+            }
+            return false;
+        }
+        if (!canvas.transactionOpen) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            canvas.transactionOpen = true;
+        }
+        return true;
     }
     void show(int64_t displayId, uint32_t wid, const OverviewPreview::ImagePtr& image,
               core::Rect physical, double zOrder) override {
@@ -254,8 +269,6 @@ public:
         const bool created = !preview.layer;
         if (!created && sameRect(preview.physical, physical) && preview.contents == image->get() &&
             preview.zOrder == zOrder) return;
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
         if (created) {
             preview.layer = [CALayer layer];
             preview.layer.contentsGravity = kCAGravityResize;
@@ -275,14 +288,11 @@ public:
             preview.layer.zPosition = zOrder;
             preview.zOrder = zOrder;
         }
-        [CATransaction commit];
     }
     void finish(int64_t displayId) override {
         auto found = m_canvases.find(displayId);
         if (found == m_canvases.end()) return;
         auto& canvas = found->second;
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
         for (auto it = canvas.images.begin(); it != canvas.images.end();) {
             if (canvas.seen.contains(it->first)) ++it;
             else {
@@ -290,17 +300,28 @@ public:
                 it = canvas.images.erase(it);
             }
         }
-        [CATransaction commit];
+        if (canvas.transactionOpen) {
+            [CATransaction commit];
+            canvas.transactionOpen = false;
+        }
     }
     void end(int64_t displayId) override {
         auto found = m_canvases.find(displayId);
         if (found == m_canvases.end()) return;
+        if (found->second.transactionOpen) {
+            [CATransaction commit];
+            found->second.transactionOpen = false;
+        }
         [found->second.panel orderOut:nil];
         [found->second.panel close];
         m_canvases.erase(found);
     }
     void reset() override {
         for (auto& [id, canvas] : m_canvases) {
+            if (canvas.transactionOpen) {
+                [CATransaction commit];
+                canvas.transactionOpen = false;
+            }
             [canvas.panel orderOut:nil];
             [canvas.panel close];
         }
@@ -347,6 +368,8 @@ struct OverviewPreview::State {
         std::vector<DrawItem> previousItems;
         bool frameOpen = false;
         bool firstPreviewLogged = false;
+        float lastScale = 1.0f;
+        bool scaleChanging = false;
         double nextSummaryLogAt = 0;
         size_t loggedShown = std::numeric_limits<size_t>::max();
         size_t loggedImages = std::numeric_limits<size_t>::max();
@@ -460,6 +483,8 @@ bool OverviewPreview::beginDisplay(int64_t displayId, core::Rect bounds, float s
     }
     state.logMode(displayId, "previews", scale, !active);
     auto& display = state.displays[displayId];
+    display.scaleChanging = active && std::abs(scale - display.lastScale) > 0.002f;
+    display.lastScale = scale;
     display.bounds = bounds;
     display.frontToBack = core::mergeFrontToBackOrder(frontToBack, display.frontToBack);
     display.previousItems = std::move(display.items);
@@ -494,6 +519,9 @@ bool OverviewPreview::ready(const std::shared_ptr<ClientWindow>& window, double 
         entry = {window, {}, 0, false};
     }
     if (entry.image) return true;
+    for (const auto& [id, display] : state.displays) {
+        if (display.scaleChanging) return false;
+    }
     // The live renderer must restore a culled or AX-shrunken source before capture.
     if (window->isHidden || window->isAXHidden || window->needsGeometryRestore) return false;
     if (state.stats.imageBytes >= state.budget) {

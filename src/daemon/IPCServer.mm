@@ -365,7 +365,6 @@ ErrorCode IPCServer::dispatchRequest(const Request& request) {
                 }
                 if (!cancelled) {
                     try {
-                        std::cout << "IPCServer: Received CAMERA_MOVE: " << x << ", " << y << std::endl;
                         auto& wm = WindowManager::instance();
                         Display& display = wm.mainDisplay();
                         if (!wm.panCamera(display, {x, y})) {

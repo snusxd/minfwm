@@ -16,6 +16,7 @@
 #include <mach-o/dyld.h>
 #include <poll.h>
 #include <pwd.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -206,35 +207,89 @@ bool installBundle(std::string& error) {
     return true;
 }
 
-bool checkHandshake(const std::string& socketPath, uid_t expectedOwner) {
+enum class HandshakeStatus {
+    Ok,
+    VersionMismatch,
+    NoResponse,
+};
+
+struct HandshakeResult {
+    HandshakeStatus status = HandshakeStatus::NoResponse;
+    std::string version;
+    uint32_t caps = 0;
+};
+
+HandshakeResult probeHandshake(const std::string& socketPath, uid_t expectedOwner) {
     struct stat info{};
-    if (lstat(socketPath.c_str(), &info) != 0) return false;
+    if (lstat(socketPath.c_str(), &info) != 0) return {};
     if (!S_ISSOCK(info.st_mode) || info.st_uid != expectedOwner || (info.st_mode & 077) != 0) {
-        return false;
+        return {};
     }
 
     UniqueFd fd(socket(AF_UNIX, SOCK_STREAM, 0));
-    if (!fd) return false;
+    if (!fd) return {};
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
-    if (socketPath.size() >= sizeof(addr.sun_path)) return false;
+    if (socketPath.size() >= sizeof(addr.sun_path)) return {};
     std::strncpy(addr.sun_path, socketPath.c_str(), sizeof(addr.sun_path) - 1);
-    if (connect(fd.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) return false;
+    if (connect(fd.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) return {};
 
     const uint8_t pkt[3] = {0x01, 0x00, MINFWM_SA_OP_HANDSHAKE};
-    if (send(fd.get(), pkt, sizeof(pkt), MSG_NOSIGNAL) != sizeof(pkt)) return false;
+    if (send(fd.get(), pkt, sizeof(pkt), MSG_NOSIGNAL) != sizeof(pkt)) return {};
 
     pollfd pfd{fd.get(), POLLIN, 0};
-    if (poll(&pfd, 1, 200) <= 0) return false;
+    if (poll(&pfd, 1, 200) <= 0) return {};
 
     uint8_t buf[64]{};
     ssize_t n = recv(fd.get(), buf, sizeof(buf), 0);
-    if (n < static_cast<ssize_t>(std::strlen(MINFWM_SA_VERSION) + 1 + sizeof(uint32_t))) return false;
-    if (std::strcmp(reinterpret_cast<const char*>(buf), MINFWM_SA_VERSION) != 0) return false;
+    if (n <= 0) return {};
 
-    uint32_t caps = 0;
-    std::memcpy(&caps, buf + std::strlen(MINFWM_SA_VERSION) + 1, sizeof(caps));
-    return (caps & MINFWM_SA_CAP_ALL) == MINFWM_SA_CAP_ALL;
+    const void* nul = std::memchr(buf, '\0', static_cast<size_t>(n));
+    if (!nul) return {};
+    const size_t versionLen = static_cast<size_t>(static_cast<const uint8_t*>(nul) - buf) + 1;
+    if (static_cast<size_t>(n) < versionLen + sizeof(uint32_t)) return {};
+
+    HandshakeResult result{};
+    result.version.assign(reinterpret_cast<const char*>(buf), versionLen - 1);
+    std::memcpy(&result.caps, buf + versionLen, sizeof(result.caps));
+    if (result.version == MINFWM_SA_VERSION && (result.caps & MINFWM_SA_CAP_ALL) == MINFWM_SA_CAP_ALL) {
+        result.status = HandshakeStatus::Ok;
+    } else {
+        result.status = HandshakeStatus::VersionMismatch;
+    }
+    return result;
+}
+
+pid_t restartDock(pid_t oldDockPid, std::string& error) {
+    if (kill(oldDockPid, SIGTERM) != 0 && errno != ESRCH) {
+        error = std::string("failed to restart Dock: ") + std::strerror(errno);
+        return -1;
+    }
+
+    pid_t newPid = -1;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        NSArray<NSRunningApplication*>* apps =
+            [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.dock"];
+        if (apps.count > 0) {
+            NSRunningApplication* app = apps.firstObject;
+            const pid_t pid = app.processIdentifier;
+            if (pid > 0 && pid != oldDockPid) {
+                newPid = pid;
+                if (app.finishedLaunching) {
+                    return newPid;
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    if (newPid > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        return newPid;
+    }
+
+    error = "timed out waiting for Dock to restart";
+    return -1;
 }
 
 bool injectIntoDock(pid_t dockPid, std::string& error) {
@@ -336,12 +391,17 @@ LoadResult installAndLoad(const std::string& targetUser) {
     }
 
     const std::string socketPath = defaultSocketPath(user);
-    if (isBundleUpToDate() && checkHandshake(socketPath, pw->pw_uid)) {
+    const bool bundleUpToDate = isBundleUpToDate();
+    const HandshakeResult initialProbe = probeHandshake(socketPath, pw->pw_uid);
+    if (bundleUpToDate && initialProbe.status == HandshakeStatus::Ok) {
         return {true, "minfwm-sa v" MINFWM_SA_VERSION " is already loaded"};
     }
 
+    std::error_code ec;
+    const bool hadExistingBundle = std::filesystem::exists(MINFWM_SA_BUNDLE_PATH, ec);
+
     std::string error;
-    if (!installBundle(error)) {
+    if (!bundleUpToDate && !installBundle(error)) {
         return {false, error};
     }
 
@@ -351,18 +411,42 @@ LoadResult installAndLoad(const std::string& targetUser) {
         return {false, "Dock process not found"};
     }
 
+    // dyld will not reload an already-loaded payload path in the same Dock process,
+    // so restart Dock whenever an existing SA may already be resident.
+    const bool needsDockRestart =
+        initialProbe.status == HandshakeStatus::VersionMismatch ||
+        initialProbe.status == HandshakeStatus::Ok ||
+        (!bundleUpToDate && hadExistingBundle);
+    if (needsDockRestart) {
+        std::filesystem::remove(socketPath, ec);
+        dockPid = restartDock(dockPid, error);
+        if (dockPid <= 0) {
+            return {false, error};
+        }
+    }
+
     // Ensure payload sees the target user's USER env if needed, though Dock already runs as that user.
     if (!injectIntoDock(dockPid, error)) {
         return {false, error};
     }
 
+    HandshakeResult lastProbe{};
     for (int attempt = 0; attempt < 20; ++attempt) {
-        if (checkHandshake(socketPath, pw->pw_uid)) {
+        lastProbe = probeHandshake(socketPath, pw->pw_uid);
+        if (lastProbe.status == HandshakeStatus::Ok) {
             return {true, "minfwm-sa v" MINFWM_SA_VERSION " loaded"};
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
+    if (lastProbe.status == HandshakeStatus::VersionMismatch) {
+        char capsBuf[16]{};
+        std::snprintf(capsBuf, sizeof(capsBuf), "0x%x", lastProbe.caps);
+        return {false, "injected into Dock, but " + socketPath +
+                           " returned incompatible SA handshake (got version " +
+                           (lastProbe.version.empty() ? std::string("<empty>") : lastProbe.version) +
+                           ", caps " + capsBuf + ", expected " MINFWM_SA_VERSION ")"};
+    }
     return {false, "injected into Dock, but " + socketPath + " did not respond to handshake"};
 }
 

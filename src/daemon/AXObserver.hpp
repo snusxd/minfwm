@@ -30,7 +30,8 @@ private:
 
     bool observeApplication(NSRunningApplication* app);
     bool observeWindow(AppObserver& app, AXUIElementRef element, bool center);
-    bool refreshWindows(AppObserver& app, bool centerNewWindows);
+    bool refreshWindows(AppObserver& app, bool centerNewWindows,
+                        const std::unordered_set<uint32_t>* liveSessionIds = nullptr);
     bool focusActivatedApplication(pid_t pid);
     void unobserveApplication(pid_t pid);
     
@@ -41,6 +42,7 @@ private:
     id m_hideObserver = nil;
     id m_unhideObserver = nil;
     id m_activateObserver = nil;
+    id m_spaceObserver = nil;
     
     bool m_started = false;
     bool m_registrationSucceeded = false;

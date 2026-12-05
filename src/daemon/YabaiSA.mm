@@ -104,19 +104,25 @@ bool receiveExact(int fd, uint8_t* data, size_t size, Deadline deadline) {
     return true;
 }
 
-bool receiveAckOrEof(int fd, bool explicitAck) {
+enum class AckStatus {
+    Ok,
+    Nack,
+    TransportError,
+};
+
+AckStatus receiveAckOrEof(int fd, bool explicitAck) {
     const Deadline deadline = Clock::now() + std::chrono::milliseconds(kTimeoutMilliseconds);
     for (;;) {
-        if (!waitFor(fd, POLLIN, deadline)) return false;
+        if (!waitFor(fd, POLLIN, deadline)) return AckStatus::TransportError;
 
         uint8_t ack = 0;
         const ssize_t received = recv(fd, &ack, 1, MSG_DONTWAIT);
-        if (received == 0) return !explicitAck;
-        if (received == 1) return ack == 0;
+        if (received == 0) return explicitAck ? AckStatus::TransportError : AckStatus::Ok;
+        if (received == 1) return ack == 0 ? AckStatus::Ok : AckStatus::Nack;
         if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
             continue;
         }
-        return false;
+        return AckStatus::TransportError;
     }
 }
 
@@ -136,13 +142,15 @@ int connectTo(const std::string& path) {
 }
 
 bool parseVersion(const std::string& version) {
-    // Accept the 1.x.y minfwm-sa wire family, with three numeric components.
+    // Accept the 1.0.x and 1.1.x minfwm-sa wire families, with three numeric components.
     const char* cursor = version.data();
     const char* end = cursor + version.size();
     for (int component = 0; component < 3; ++component) {
         unsigned value = 0;
         const auto parsed = std::from_chars(cursor, end, value);
-        if (parsed.ec != std::errc{} || parsed.ptr == cursor || (component == 0 && value != 1)) return false;
+        if (parsed.ec != std::errc{} || parsed.ptr == cursor) return false;
+        if (component == 0 && value != 1) return false;
+        if (component == 1 && value > 1) return false;
         if (component == 2) return parsed.ptr == end;
         if (parsed.ptr == end || *parsed.ptr != '.') return false;
         cursor = parsed.ptr + 1;
@@ -204,12 +212,14 @@ std::vector<uint8_t> YabaiSA::encodePinnedPacket(uint32_t wid, uint32_t ownerPid
 }
 
 bool YabaiSA::handshake() {
+    m_persistentFd.reset();
     m_compatible = false;
     m_transformSupport = false;
     m_overviewSupport = false;
     m_nativeHandoffSupport = false;
     m_pinnedLevelSupport = false;
     m_windowFocusSupport = false;
+    m_batchSupport = false;
     if (!isOwnedSocket()) return false;
     UniqueFd fd(connectTo(m_socketPath));
     if (!fd) return false;
@@ -243,29 +253,49 @@ bool YabaiSA::handshake() {
                               (static_cast<uint32_t>(attributes[3]) << 24);
         m_compatible = parseVersion(version);
         m_windowFocusSupport = m_compatible && (caps & MINFWM_SA_CAP_WINDOW_FOCUS) != 0;
-        m_transformSupport = (version == MINFWM_SA_VERSION) &&
+        m_transformSupport = m_compatible &&
             (caps & MINFWM_SA_CAP_TRANSFORM) != 0 &&
             (caps & MINFWM_SA_CAP_LIFECYCLE_V2) != 0;
         m_overviewSupport = m_transformSupport && (caps & MINFWM_SA_CAP_OVERVIEW) != 0;
         m_nativeHandoffSupport = m_overviewSupport && (caps & MINFWM_SA_CAP_NATIVE_HANDOFF) != 0;
         m_pinnedLevelSupport = m_transformSupport && (caps & MINFWM_SA_CAP_PINNED_LEVELS) != 0;
+        m_batchSupport = m_transformSupport && (caps & MINFWM_SA_CAP_BATCH) != 0;
     }
     return result && m_compatible;
 }
 
 bool YabaiSA::sendPacket(const std::vector<uint8_t>& packet, bool explicitAck) const {
-    if (packet.size() < 3 || packet.size() > MINFWM_SA_SOCKET_BUFF_LEN || !isOwnedSocket()) return false;
-    UniqueFd fd(connectTo(m_socketPath));
-    if (!fd) return false;
+    if (packet.size() < 3 || packet.size() > MINFWM_SA_SOCKET_BUFF_LEN) return false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool reused = static_cast<bool>(m_persistentFd);
+        if (reused) {
+            pollfd pfd{m_persistentFd.get(), POLLIN, 0};
+            if (poll(&pfd, 1, 0) > 0 &&
+                (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                m_persistentFd.reset();
+                reused = false;
+            }
+        }
+        if (!m_persistentFd) {
+            if (!isOwnedSocket()) return false;
+            m_persistentFd.reset(connectTo(m_socketPath));
+            if (!m_persistentFd) return false;
+        }
 
-    bool result = sendAll(fd.get(), packet.data(), packet.size());
-    if (result) {
-        // Current Yabai closes the request socket without a payload for these
-        // operations. A zero byte is accepted by test doubles as an explicit ACK.
-        result = receiveAckOrEof(fd.get(), explicitAck);
+        if (!sendAll(m_persistentFd.get(), packet.data(), packet.size())) {
+            m_persistentFd.reset();
+            if (reused && attempt == 0) continue;
+            return false;
+        }
+
+        const AckStatus status = receiveAckOrEof(m_persistentFd.get(), explicitAck);
+        if (status == AckStatus::Ok) return true;
+        if (status == AckStatus::Nack) return false;
+        m_persistentFd.reset();
+        if (reused && attempt == 0) continue;
+        return false;
     }
-    shutdown(fd.get(), SHUT_RDWR);
-    return result;
+    return false;
 }
 
 bool YabaiSA::moveWindow(uint32_t wid, int x, int y) const {
@@ -313,6 +343,7 @@ bool YabaiSA::normalizeNativeWindow(uint32_t wid, CGRect nativeFrame) const {
 }
 
 BackendResult YabaiSABackend::recoverNativePresentation(uint32_t wid, CGRect nativeFrame) {
+    flushFrameBatch();
     if (m_transformOwners.contains(wid)) return {BackendCode::failed};
     const bool recovered = m_sa.normalizeNativeWindow(wid, nativeFrame) && m_checkPosition &&
         m_checkPosition(nullptr, wid, static_cast<int>(std::lround(nativeFrame.origin.x)), static_cast<int>(std::lround(nativeFrame.origin.y)));
@@ -358,11 +389,17 @@ BackendResult YabaiSABackend::presentOverviewPreservingTransform(AXUIElementRef 
 
 BackendResult YabaiSABackend::presentOverviewImpl(AXUIElementRef element, uint32_t wid, int x, int y, float scale, bool preserve) {
     if (!supportsOverview()) return {BackendCode::unsupported};
-    if (!wid || !std::isfinite(scale) || scale < 0.2f || scale > 1) return {BackendCode::failed};
+    if (!wid || x < -16000 || x > 16000 || y < -16000 || y > 16000 ||
+        !std::isfinite(scale) || scale < 0.2f || scale > 1) return {BackendCode::failed};
     m_transformed.insert(wid); // A missing ACK can follow a successful server operation.
     m_transformOwners.insert(wid);
-    const bool applied = m_sa.overviewWindow(wid, x, y, static_cast<uint32_t>(std::lround(scale * 1000))) &&
-        m_checkPosition && m_checkPosition(element, wid, x, y);
+    const uint32_t scalePermille = static_cast<uint32_t>(std::lround(scale * 1000));
+    if (m_inBatch) {
+        m_batchEntries.push_back({wid, x, y, scalePermille});
+        return {BackendCode::ok};
+    }
+    const bool ack = m_sa.overviewWindow(wid, x, y, scalePermille);
+    const bool applied = preserve ? ack : (ack && m_checkPosition && m_checkPosition(element, wid, x, y));
     if (!applied && !preserve) (void)resetTransform(wid);
     return {applied ? BackendCode::ok : BackendCode::failed};
 }
@@ -373,6 +410,23 @@ std::vector<uint8_t> YabaiSA::encodeTransformPacket(uint32_t wid, uint32_t owner
     appendU32(body, ownerPid);
     appendI32(body, x);
     appendI32(body, y);
+    return finishPacket(std::move(body));
+}
+
+std::vector<uint8_t> YabaiSA::encodeTransformBatchPacket(uint32_t ownerPid,
+                                                         const std::vector<TransformBatchEntry>& entries) {
+    if (entries.size() > (MINFWM_SA_SOCKET_BUFF_LEN - 7) / 16) return {};
+    std::vector<uint8_t> body;
+    body.reserve(1 + 4 + 2 + entries.size() * 16);
+    body.push_back(MINFWM_SA_OP_TRANSFORM_BATCH);
+    appendU32(body, ownerPid);
+    appendU16(body, static_cast<uint16_t>(entries.size()));
+    for (const auto& entry : entries) {
+        appendU32(body, entry.wid);
+        appendI32(body, entry.x);
+        appendI32(body, entry.y);
+        appendU32(body, entry.scalePermille);
+    }
     return finishPacket(std::move(body));
 }
 
@@ -388,6 +442,21 @@ bool YabaiSA::transformWindow(uint32_t wid, int x, int y) const {
         sendPacket(encodeTransformPacket(wid, static_cast<uint32_t>(getpid()), x, y), true);
 }
 
+bool YabaiSA::transformBatch(const std::vector<TransformBatchEntry>& entries) const {
+    if (!supportsBatch()) return false;
+    if (entries.empty()) return true;
+    constexpr size_t kMaxBatchEntries = (MINFWM_SA_SOCKET_BUFF_LEN - 7) / 16;
+    const uint32_t ownerPid = static_cast<uint32_t>(getpid());
+    for (size_t offset = 0; offset < entries.size(); offset += kMaxBatchEntries) {
+        const size_t chunkSize = std::min(kMaxBatchEntries, entries.size() - offset);
+        std::vector<TransformBatchEntry> chunk(entries.begin() + static_cast<std::ptrdiff_t>(offset),
+                                               entries.begin() + static_cast<std::ptrdiff_t>(offset + chunkSize));
+        const auto packet = encodeTransformBatchPacket(ownerPid, chunk);
+        if (packet.empty() || !sendPacket(packet, true)) return false;
+    }
+    return true;
+}
+
 bool YabaiSA::resetTransform(uint32_t wid) const {
     return wid && supportsTransforms() &&
         sendPacket(encodeResetTransformPacket(wid, static_cast<uint32_t>(getpid())), true);
@@ -398,7 +467,11 @@ YabaiSABackend::~YabaiSABackend() {
 }
 
 BackendResult YabaiSABackend::resetTransform(uint32_t wid) {
-    if (!m_transformOwners.contains(wid)) return {BackendCode::ok};
+    flushFrameBatch();
+    if (!m_transformOwners.contains(wid)) {
+        m_transformed.erase(wid);
+        return {BackendCode::ok};
+    }
     const bool reset = m_sa.resetTransform(wid);
     traceWindow("sa.reset", wid, [&](auto& out) { out << " ack=" << reset; });
     if (!reset) return {BackendCode::failed};
@@ -432,41 +505,88 @@ bool YabaiSABackend::initialize(bool allowAdministratorLoad) {
     return initiallyAvailable || m_sa.handshake();
 }
 
+void YabaiSABackend::beginFrameBatch() {
+    if (!supportsBatch()) return;
+    m_inBatch = true;
+    m_batchEntries.clear();
+    m_failedBatchWids.clear();
+}
+
+void YabaiSABackend::flushFrameBatch() {
+    if (!m_inBatch || m_batchEntries.empty()) return;
+    if (!m_sa.transformBatch(m_batchEntries)) {
+        for (const auto& entry : m_batchEntries) {
+            const bool ok = entry.scalePermille == 1000
+                ? m_sa.transformWindow(entry.wid, entry.x, entry.y)
+                : m_sa.overviewWindow(entry.wid, entry.x, entry.y, entry.scalePermille);
+            if (!ok) {
+                m_failedBatchWids.push_back(entry.wid);
+            }
+        }
+    }
+    m_batchEntries.clear();
+}
+
+void YabaiSABackend::endFrameBatch() {
+    if (!m_inBatch) return;
+    flushFrameBatch();
+    m_inBatch = false;
+}
+
+std::vector<uint32_t> YabaiSABackend::consumeFailedBatchWids() {
+    std::vector<uint32_t> failed;
+    failed.swap(m_failedBatchWids);
+    return failed;
+}
+
 BackendResult YabaiSABackend::move(AXUIElementRef element, uint32_t wid, int x, int y) {
+    return move(element, wid, x, y, false);
+}
+
+BackendResult YabaiSABackend::move(AXUIElementRef element, uint32_t wid, int x, int y, bool preserveTransformOnFailure) {
     if (!available()) return {BackendCode::unavailable};
     if (usesTransforms()) {
-        if (!wid) return {BackendCode::failed};
+        if (!wid || x < -16000 || x > 16000 || y < -16000 || y > 16000) return {BackendCode::failed};
         // Track before sending: a lost ACK may follow a successful transform.
         m_transformed.insert(wid);
         m_transformOwners.insert(wid);
-        traceWindow("sa.transform-request", wid, [&](auto& out) { out << " target=" << x << ',' << y << " preserve=0"; });
+        if (m_inBatch) {
+            m_batchEntries.push_back({wid, x, y, 1000});
+            return {BackendCode::ok};
+        }
+        traceWindow("sa.transform-request", wid, [&](auto& out) { out << " target=" << x << ',' << y << " preserve=" << (preserveTransformOnFailure ? 1 : 0); });
         const bool ack = m_sa.transformWindow(wid, x, y);
         const bool matched = ack && m_checkPosition && m_checkPosition(element, wid, x, y);
         const bool applied = ack && matched;
-        traceWindow("sa.transform-result", wid, [&](auto& out) { out << " ack=" << ack << " checked=" << (ack && bool(m_checkPosition)) << " matched=" << matched << " reset_on_failure=1"; });
-        if (!applied) (void)resetTransform(wid);
+        const bool resetOnFailure = !preserveTransformOnFailure;
+        traceWindow("sa.transform-result", wid, [&](auto& out) { out << " ack=" << ack << " checked=" << (ack && bool(m_checkPosition)) << " matched=" << matched << " reset_on_failure=" << (resetOnFailure ? 1 : 0); });
+        if (!applied && resetOnFailure) (void)resetTransform(wid);
         return {applied ? BackendCode::ok : BackendCode::failed};
     }
     const bool moved = m_sa.moveWindow(wid, x, y) && m_checkPosition && m_checkPosition(element, wid, x, y);
     return {moved ? BackendCode::ok : BackendCode::failed};
 }
 
-BackendResult YabaiSABackend::movePreservingTransform(AXUIElementRef element, uint32_t wid, int x, int y) {
+BackendResult YabaiSABackend::movePreservingTransform(AXUIElementRef, uint32_t wid, int x, int y) {
     if (!available()) return {BackendCode::unavailable};
     if (!usesTransforms() || !wid) return {BackendCode::unsupported};
+    if (x < -16000 || x > 16000 || y < -16000 || y > 16000) return {BackendCode::failed};
     m_transformed.insert(wid);
     m_transformOwners.insert(wid);
+    if (m_inBatch) {
+        m_batchEntries.push_back({wid, x, y, 1000});
+        return {BackendCode::ok};
+    }
     traceWindow("sa.transform-request", wid, [&](auto& out) { out << " target=" << x << ',' << y << " preserve=1"; });
     const bool ack = m_sa.transformWindow(wid, x, y);
-    const bool matched = ack && m_checkPosition && m_checkPosition(element, wid, x, y);
-    const bool applied = ack && matched;
-    traceWindow("sa.transform-result", wid, [&](auto& out) { out << " ack=" << ack << " checked=" << (ack && bool(m_checkPosition)) << " matched=" << matched << " reset_on_failure=0"; });
-    // A lost ACK/readback may follow a successful operation. Retain ownership
+    traceWindow("sa.transform-result", wid, [&](auto& out) { out << " ack=" << ack << " checked=0 matched=" << ack << " reset_on_failure=0"; });
+    // A lost ACK may follow a successful operation. Retain ownership
     // and retry without exposing the app's independently clamped native frame.
-    return {applied ? BackendCode::ok : BackendCode::failed};
+    return {ack ? BackendCode::ok : BackendCode::failed};
 }
 
 BackendResult YabaiSABackend::focusWindow(uint32_t wid) {
+    flushFrameBatch();
     return {m_sa.focusWindow(wid) ? BackendCode::ok : BackendCode::failed};
 }
 
@@ -475,6 +595,7 @@ BackendResult YabaiSABackend::resize(AXUIElementRef, uint32_t, float, float) {
 }
 
 BackendResult YabaiSABackend::moveNative(AXUIElementRef element, uint32_t wid, int x, int y) {
+    flushFrameBatch();
     traceWindow("sa.native-request", wid, [&](auto& out) { out << " target=" << x << ',' << y << " transformed=" << hasTransform(wid) << " atomic=" << nativeMovePreservesLayer(); });
     if (!available() || !wid) return {BackendCode::unavailable};
     if (nativeMovePreservesLayer() && m_transformed.contains(wid)) {
@@ -495,11 +616,13 @@ BackendResult YabaiSABackend::moveNative(AXUIElementRef element, uint32_t wid, i
 
 BackendResult YabaiSABackend::setLayer(AXUIElementRef, uint32_t wid, int layer) {
     if (!available()) return {BackendCode::unavailable};
+    flushFrameBatch();
     return {m_sa.setWindowLayer(wid, layer) ? BackendCode::ok : BackendCode::failed};
 }
 
 BackendResult YabaiSABackend::setPinnedLayer(AXUIElementRef, uint32_t wid, bool alwaysOnTop) {
     if (!available()) return {BackendCode::unavailable};
+    flushFrameBatch();
     return {m_sa.setWindowPinned(wid, alwaysOnTop) ? BackendCode::ok : BackendCode::failed};
 }
 

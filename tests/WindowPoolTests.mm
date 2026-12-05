@@ -120,6 +120,21 @@ int main() {
         expect(closedRemoved.size() == 1 && closedRemoved.front() == closed && retainedClosedPool.windows().size() == 1,
                "closed retained windows are removed without removing another application's windows");
 
+        minfwm::WindowPool offSpacePool(&fixedWindowId);
+        const auto offSpaceWindow = offSpacePool.addWindow(secondRef);
+        offSpaceWindow->virtualRect = {1200, -300, 800, 600};
+        offSpaceWindow->virtualCoordinatesInitialized = true;
+        const std::unordered_set<uint32_t> activeSessionIds{42};
+        expect(offSpacePool.removeUnlistedWindows(getpid(), {}, &activeSessionIds).empty() &&
+               offSpacePool.findWindowByWID(42) == offSpaceWindow &&
+               offSpaceWindow->virtualRect.x == 1200 && offSpaceWindow->virtualRect.y == -300,
+               "unlisted window still alive in session IDs (off-Space) is preserved with its virtualRect");
+        const std::unordered_set<uint32_t> emptySessionIds{};
+        const auto evictedClosed = offSpacePool.removeUnlistedWindows(getpid(), {}, &emptySessionIds);
+        expect(evictedClosed.size() == 1 && evictedClosed.front() == offSpaceWindow &&
+               offSpacePool.windows().empty(),
+               "unlisted window absent from session IDs is evicted");
+
         CFRelease(firstRef);
         CFRelease(secondRef);
     }
